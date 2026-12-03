@@ -1,0 +1,14 @@
+# macOS / Xcode / Swift build outputs
+.DS_Store
+**/.DS_Store
+app/DeskPet.app/
+app/.DeskPet.bin.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Node / Editor
+node_modules/
+.vscode/
+*.log

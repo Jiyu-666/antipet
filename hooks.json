@@ -1,0 +1,61 @@
+{
+  "desk-pet-observer": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-bridge.mjs PreToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-bridge.mjs PostToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs PostInvocation",
+        "timeout": 3
+      },
+      {
+        "type": "command",
+        "command": "python3 ./scripts/advise_context.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs Stop",
+        "timeout": 3
+      }
+    ]
+  }
+}

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141B29"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="ghostGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark rounded container -->
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bgGrad)" stroke="#334155" stroke-width="2"/>
+
+  <!-- Soft ground shadow -->
+  <ellipse cx="64" cy="99" rx="22" ry="5" fill="#090D16" opacity="0.65"/>
+
+  <!-- Pixel-inspired Ghost Silhouette -->
+  <path d="M 38 56
+           C 38 35, 50 28, 64 28
+           C 78 28, 90 35, 90 56
+           L 90 88
+           Q 83 94, 77 88
+           Q 71 82, 64 88
+           Q 57 94, 51 88
+           Q 44 82, 38 88 Z"
+        fill="url(#ghostGrad)" stroke="#0F172A" stroke-width="3" stroke-linejoin="round"/>
+
+  <!-- Rosy pixel cheeks -->
+  <rect x="44" y="61" width="7" height="4" rx="2" fill="#FDA4AF" opacity="0.85"/>
+  <rect x="77" y="61" width="7" height="4" rx="2" fill="#FDA4AF" opacity="0.85"/>
+
+  <!-- Glowing cyber eyes -->
+  <rect x="50" y="49" width="7" height="10" rx="3" fill="#0F172A"/>
+  <rect x="71" y="49" width="7" height="10" rx="3" fill="#0F172A"/>
+  <rect x="52" y="51" width="3" height="4" rx="1.2" fill="#38BDF8"/>
+  <rect x="73" y="51" width="3" height="4" rx="1.2" fill="#38BDF8"/>
+
+  <!-- Subtle smile -->
+  <path d="M 60 63 Q 64 66.5 68 63" fill="none" stroke="#0F172A" stroke-width="2.4" stroke-linecap="round"/>
+
+  <!-- Status badge -->
+  <circle cx="96" cy="32" r="13" fill="#38BDF8" stroke="#141B29" stroke-width="4"/>
+  <circle cx="96" cy="32" r="4.5" fill="#FFFFFF"/>
+</svg>
