@@ -1,8 +1,34 @@
 <div align="center">
-  <img src="assets/logo.svg" width="96" height="96" alt="Antipet Logo" />
-  <h1>Antipet</h1>
-  <p><strong>A native macOS floating companion & zero-token context advisor for Antigravity parallel workflows</strong></p>
-  <p>面向 Antigravity 多任务并行的原生 macOS 桌面伴侣与零 Token 消耗上下文顾问插件</p>
+  <img src="assets/hero-banner.png" width="100%" alt="Antipet Hero Banner" />
+  <br /><br />
+  <p>
+    <img src="https://img.shields.io/badge/Platform-macOS-0D1117?style=for-the-badge&logo=apple&logoColor=white" alt="macOS" />
+    <img src="https://img.shields.io/badge/Swift-5-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 5" />
+    <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" />
+    <img src="https://img.shields.io/badge/Hook_Overhead-0_Tokens-10B981?style=for-the-badge" alt="0 Tokens" />
+    <img src="https://img.shields.io/badge/License-MIT-7C3AED?style=for-the-badge" alt="MIT License" />
+  </p>
+  <p><strong>Native macOS floating desktop companion &amp; zero-token context advisor for Antigravity parallel workflows.</strong></p>
+  <p>面向 Antigravity 多任务并行的原生 macOS 桌面伴侣与零 Token 消耗上下文顾问插件。</p>
+</div>
+
+---
+
+## Preview / 界面预览
+
+<div align="center">
+  <img src="assets/card-preview.png" width="92%" alt="Antipet Floating Card & Status Pill Preview" />
+  <p><em>Floating frosted task card with live Main / BTW tabs, token pills, actionable context warnings, and one-click Accessibility jump.</em></p>
+</div>
+
+---
+
+## Built-in Skins & Live States / 内置皮肤与实时状态
+
+Antipet ships with two built-in pixel companions (`builtin:pixel-ghost` and `builtin:pixel-bot`) and supports custom PNG, animated GIF, or multi-state sprite packs via the `hatch-pet-skin` skill.
+
+<div align="center">
+  <img src="assets/skins-states.png" width="92%" alt="Antipet Built-in Skins and Live States" />
 </div>
 
 ---
@@ -18,12 +44,26 @@ When running multiple Antigravity conversations, `/btw` side threads, and multi-
 
 ---
 
+## Architecture / 工作原理
+
+```mermaid
+flowchart LR
+    A["Antigravity IDE<br/>(Lifecycle Hooks)"] -->|"Pre/PostToolUse, Stop<br/>(always returns allow)"| B["hook-bridge.mjs<br/>(Node.js)"]
+    A -->|"SessionStart / Stop"| C["advise_context.py<br/>(0-Token Markdown + Telemetry)"]
+    B -->|"127.0.0.1:47921/state<br/>X-DeskPet-Token"| D["DeskPet.app<br/>(Native SwiftUI/AppKit)"]
+    C -->|"127.0.0.1:47921/advisor"| D
+    E[("SQLite + Transcripts<br/>(Read-Only Local Truth)")] -.->|"5s Reconcile Sync"| D
+    D -->|"macOS Accessibility<br/>Zero-Flash Click-to-Jump"| A
+```
+
+---
+
 ## Core Features / 核心特性
 
 ### 1. Native macOS Desktop Pet & Parallel Task Card
 - **Floating status pill & character**: Compact non-activating panel (`⌥ + ⌘ + P` to toggle) displaying live pending alerts (`待确认` / `报错` / `已完成`) and active work (`运行中` / `后台`).
 - **Main vs. BTW tabs**: Cleanly separates main conversations from `/btw` side threads while automatically filtering out internal system subagents.
-- **One-click conversation jump**: Click any card row or the bottom advisor bar to activate Antigravity and switch directly to that conversation via macOS Accessibility (with `Cmd+K` search fallback and zero-flash sidebar pressing).
+- **One-click conversation jump**: Click any card row or the actionable bottom advisor bar to activate Antigravity and switch directly to that conversation via macOS Accessibility (with `Cmd+K` search fallback and zero-flash sidebar pressing).
 - **Zero intrusion**: Silent by default (optional quiet macOS banner toggle), across-space float control (`Topmost` / `Floating` / `Normal`), auto-hide during other fullscreen apps, and never steals keyboard focus.
 
 ### 2. Zero-Token Context & Model-Tier Advisor (`advise_context.py`)
@@ -32,13 +72,13 @@ When running multiple Antigravity conversations, `/btw` side threads, and multi-
   - Alerts at **150K / 200K / 300K** context thresholds (accounting for 512K window blind spots) and resets cleanly after `/compact`.
   - Detects **> 5 min idle cold-cache drops** and **uncompacted `/btw` first-turn cold reads**.
   - **Teamwork & research aware model-tier advice**: Inspects session history and orchestration tool usage (`invoke_subagent`, `send_message`, `run_workflow`, etc.) so multi-agent Teamwork controllers and scientific research main threads are never mistakenly told to downgrade to lightweight models.
-- **Live floating card telemetry**: Shows per-row token pills (color-coded by context level) and actionable tips right inside the pet's floating card, with one-click dismiss on both task rows and the bottom advisor bar.
+- **Smart floating card telemetry**: Shows per-row token pills (color-coded by context level) and actionable tips right inside the pet's floating card, while hiding healthy finished conversations so completed chats clear automatically on click or view.
 
 ### 3. Built-in Agent Skills / 内置技能
 - **`conversation-handoff`**: Say 「生成交接卡」 to distill a compact ≤30-line handoff card before starting a clean session, or 「体检当前对话」 / 「我现在该用什么模型档位」 for an on-demand health check via `advise_context.py --inspect`.
 - **`hatch-pet-skin`**: List, hot-switch, import transparent PNG / animated GIF / multi-state packs (`idle`, `working`, `alert`, `error`, `done`, `sleep`), or generate new custom skins cleanly outside the repo.
 
-### 4. Strictly Read-Only Architecture / 严格只读安全设计
+### 4. Strictly Read-Only Security Design / 严格只读安全设计
 - Every `PreToolUse` / `PreInvocation` hook unconditionally returns allow and **never blocks or modifies tool approval rules**.
 - Local HTTP bridge binds strictly to `127.0.0.1:47921` protected by a per-user random `bridge-token` (`0600`).
 - Local state reconciler reads Antigravity SQLite/transcripts strictly in read-only mode (`SQLITE_OPEN_READONLY` / `mode=ro`).
