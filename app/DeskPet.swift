@@ -2450,6 +2450,7 @@ final class TaskCardViewController {
             self?.controller?.selectCardTab(mode)
         }
         advisorFooter.onClick = { [weak self] cid in
+            self?.controller?.dismissAdvisor(cid)
             self?.controller?.openConversation(cid)
         }
         advisorFooter.onDismiss = { [weak self] cid in
@@ -4065,20 +4066,26 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         return "对话 \(String(cid.prefix(8)))"
     }
 
+    private func isFooterEligibleAdvisor(_ adv: AdvisorSnapshot, cutoff: TimeInterval) -> Bool {
+        let cid = adv.conversationId
+        let hasUserIdentity = (tasks[cid] != nil) || (recentMeta[cid] != nil)
+        let dismissedTime = dismissedAt["advisor:\(cid)"] ?? 0
+        let notDismissed = dismissedTime < (adv.updatedAt.timeIntervalSince1970 - 1.0)
+        let hasActionableAdvice = (adv.severity != "ok") || !adv.summaryTip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return adv.ctxTokens > 0
+            && adv.updatedAt.timeIntervalSince1970 > cutoff
+            && hasUserIdentity
+            && notDismissed
+            && hasActionableAdvice
+    }
+
     private func footerAdvisorForTab(_ tab: CardTabMode, visibleTasks: [TaskRecord]) -> (snapshot: AdvisorSnapshot, title: String)? {
         let visibleIds = Set(visibleTasks.map { $0.conversationId })
         let cutoff = Date().timeIntervalSince1970 - 24 * 3600
         let candidates = advisorSnapshots.values
             .filter { adv in
-                let cid = adv.conversationId
-                let hasUserIdentity = (tasks[cid] != nil) || (recentMeta[cid] != nil)
-                let dismissedTime = dismissedAt["advisor:\(cid)"] ?? 0
-                let notDismissed = dismissedTime < (adv.updatedAt.timeIntervalSince1970 - 1.0)
-                return adv.ctxTokens > 0
-                    && adv.updatedAt.timeIntervalSince1970 > cutoff
-                    && !visibleIds.contains(cid)
-                    && hasUserIdentity
-                    && notDismissed
+                isFooterEligibleAdvisor(adv, cutoff: cutoff)
+                    && !visibleIds.contains(adv.conversationId)
                     && (tab == .btw ? adv.isBtw : !adv.isBtw)
             }
             .sorted { a, b in
@@ -4094,15 +4101,7 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
     private func recentFooterAdvisorPayload() -> [String: Any] {
         let cutoff = Date().timeIntervalSince1970 - 24 * 3600
         guard let adv = advisorSnapshots.values
-            .filter({ adv in
-                let cid = adv.conversationId
-                let hasUserIdentity = (tasks[cid] != nil) || (recentMeta[cid] != nil)
-                let dismissedTime = dismissedAt["advisor:\(cid)"] ?? 0
-                return adv.ctxTokens > 0
-                    && adv.updatedAt.timeIntervalSince1970 > cutoff
-                    && hasUserIdentity
-                    && dismissedTime < (adv.updatedAt.timeIntervalSince1970 - 1.0)
-            })
+            .filter({ isFooterEligibleAdvisor($0, cutoff: cutoff) })
             .sorted(by: { $0.updatedAt > $1.updatedAt })
             .first else {
             return [:]
@@ -4292,6 +4291,12 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
                     existing.titleIsReal = true
                 }
             }
+            if !existing.isBtwThread && (existing.state == .running || existing.state == .background),
+               let row = snap.dbRows[cid],
+               row.status == "CASCADE_RUN_STATUS_IDLE" && !row.notFullyIdle,
+               Date().timeIntervalSince(existing.updatedAt) >= 2.0 {
+                existing.state = .ready
+            }
             tasks[cid] = existing
         }
 
@@ -4352,8 +4357,12 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         // Blocking alerts (.needs_input / .error) stay visible until actually resolved or explicitly dismissed via 'x'.
         // Running / background tasks always stay visible and still jump cleanly to their conversation.
         if let t = clickedTask, t.state == .ready {
+            let nowTs = Date().timeIntervalSince1970
             tasks.removeValue(forKey: cid)
-            dismissedAt[cid] = Date().timeIntervalSince1970
+            dismissedAt[cid] = nowTs
+            if let adv = advisorSnapshots[cid], adv.severity != "warn" && adv.severity != "crit" {
+                dismissedAt["advisor:\(cid)"] = nowTs
+            }
             saveDismissedMap(dismissedAt)
             saveTasks(tasks)
             refreshCardContents()
