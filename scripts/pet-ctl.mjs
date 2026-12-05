@@ -7,6 +7,7 @@
  *   node ./scripts/pet-ctl.mjs import <source-image-or-dir> [skin-name]
  *   node ./scripts/pet-ctl.mjs set-skin <skin-id>
  *   node ./scripts/pet-ctl.mjs set-scale <0.50-2.20>
+ *   node ./scripts/pet-ctl.mjs reset-position (alias: reset-pos)
  *   node ./scripts/pet-ctl.mjs sync
  *   node ./scripts/pet-ctl.mjs reload
  *   node ./scripts/pet-ctl.mjs launch
@@ -151,6 +152,15 @@ async function main() {
     return;
   }
 
+  if (cmd === 'reset-position' || cmd === 'reset-pos') {
+    const res = await apiRequest('POST', '/reset-position', {});
+    console.log(JSON.stringify(res.data, null, 2));
+    if (res.status < 200 || res.status >= 300 || res.data?.ok === false) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (cmd === 'reconcile') {
     const res = await apiRequest('POST', '/reconcile', {});
     console.log(JSON.stringify(res.data, null, 2));
@@ -285,7 +295,7 @@ async function main() {
     return;
   }
 
-  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | reload | launch');
+  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | reset-position (reset-pos) | reload | launch');
   process.exit(1);
 }
 

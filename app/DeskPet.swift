@@ -1815,15 +1815,23 @@ final class PetCanvasView: NSView {
         let dy = cur.y - dragStartScreen.y
         if hypot(dx, dy) > 3.5 { didDrag = true }
         if didDrag {
-            win.setFrameOrigin(NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy))
+            let proposed = NSPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy)
+            let origin = controller?.clampedPetOrigin(proposed, size: win.frame.size, preferCursorScreen: true) ?? proposed
+            win.setFrameOrigin(origin)
             controller?.repositionCardPanel()
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         if didDrag {
-            if let origin = window?.frame.origin {
-                controller?.savePetPosition(origin)
+            if let win = window, let controller = controller {
+                let frame = win.frame
+                let origin = controller.clampedPetOrigin(frame.origin, size: frame.size, preferCursorScreen: true)
+                if origin != frame.origin {
+                    win.setFrameOrigin(origin)
+                    controller.repositionCardPanel()
+                }
+                controller.savePetPosition(win.frame.origin)
             }
         } else {
             controller?.toggleCardPanel(userInitiated: true)
@@ -2739,20 +2747,121 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         return NSSize(width: ceil(148 * s), height: ceil(130 * s))
     }
 
-    private func preferredInitialScreen() -> NSScreen {
+    private func preferredInitialScreen() -> NSScreen? {
         let mouseLoc = NSEvent.mouseLocation
         if let s = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) {
             return s
         }
-        return NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    func defaultPetOrigin(for size: NSSize, on screen: NSScreen? = nil) -> NSPoint {
+        guard let visibleFrame = (screen ?? preferredInitialScreen())?.visibleFrame else { return .zero }
+        let proposed = NSPoint(
+            x: visibleFrame.maxX - size.width - 36,
+            y: visibleFrame.minY + min(260, visibleFrame.height * 0.16)
+        )
+        return clampedOrigin(proposed, size: size, inside: visibleFrame)
+    }
+
+    func targetScreen(for proposedRect: NSRect, preferCursorScreen: Bool) -> NSScreen? {
+        let screens = NSScreen.screens
+        if preferCursorScreen {
+            let cursor = NSEvent.mouseLocation
+            if let screen = screens.first(where: { $0.frame.contains(cursor) }) { return screen }
+        }
+
+        let midpoint = NSPoint(x: proposedRect.midX, y: proposedRect.midY)
+        if let screen = screens.first(where: { $0.visibleFrame.contains(midpoint) })
+            ?? screens.first(where: { $0.frame.contains(midpoint) }) {
+            return screen
+        }
+
+        var largestOverlap: CGFloat = 0
+        var overlappingScreen: NSScreen?
+        for screen in screens {
+            let overlap = screen.frame.intersection(proposedRect)
+            guard !overlap.isEmpty else { continue }
+            let area = overlap.width * overlap.height
+            if area > largestOverlap {
+                largestOverlap = area
+                overlappingScreen = screen
+            }
+        }
+        if let screen = overlappingScreen { return screen }
+
+        func distance(to screen: NSScreen) -> CGFloat {
+            let frame = screen.visibleFrame
+            let dx = max(0, frame.minX - midpoint.x, midpoint.x - frame.maxX)
+            let dy = max(0, frame.minY - midpoint.y, midpoint.y - frame.maxY)
+            return hypot(dx, dy)
+        }
+        return screens.min(by: { distance(to: $0) < distance(to: $1) }) ?? preferredInitialScreen()
+    }
+
+    func clampedPetOrigin(_ proposedOrigin: NSPoint, size: NSSize, preferCursorScreen: Bool = false) -> NSPoint {
+        let rect = NSRect(origin: proposedOrigin, size: size)
+        guard let screen = targetScreen(for: rect, preferCursorScreen: preferCursorScreen) else { return proposedOrigin }
+        return clampedOrigin(proposedOrigin, size: size, inside: screen.visibleFrame)
+    }
+
+    private func clampedOrigin(_ origin: NSPoint, size: NSSize, inside frame: NSRect) -> NSPoint {
+        func clamp(_ value: CGFloat, lower: CGFloat, upper: CGFloat, length: CGFloat) -> CGFloat {
+            let margin = min(4, max(0, (upper - lower - length) / 2))
+            let minimum = lower + margin
+            let maximum = max(minimum, upper - length - margin)
+            return min(maximum, max(minimum, value))
+        }
+        return NSPoint(
+            x: clamp(origin.x, lower: frame.minX, upper: frame.maxX, length: size.width),
+            y: clamp(origin.y, lower: frame.minY, upper: frame.maxY, length: size.height)
+        )
+    }
+
+    func ensurePetWithinVisibleBounds(persist: Bool) {
+        let frame = petPanel.frame
+        let origin = clampedPetOrigin(frame.origin, size: frame.size, preferCursorScreen: false)
+        guard hypot(origin.x - frame.minX, origin.y - frame.minY) > 0.5 else { return }
+
+        petPanel.setFrameOrigin(origin)
+        let wasOffscreen = !NSScreen.screens.contains { !$0.frame.intersection(frame).isEmpty }
+        if persist || (wasOffscreen && (config.posX != nil || config.posY != nil)) {
+            savePetPosition(origin)
+        }
+        if cardOpen { repositionCardPanel() }
+    }
+
+    @discardableResult
+    func resetPetPosition(showIfHidden: Bool = true) -> NSPoint {
+        let wasConfigHidden = !config.visible
+        config.posX = nil
+        config.posY = nil
+        if showIfHidden { config.visible = true }
+        saveConfig(config)
+
+        let prevHiddenByFS = hiddenByFullscreen
+        let origin = defaultPetOrigin(for: petWindowSize(), on: preferredInitialScreen())
+        petPanel.setFrameOrigin(origin)
+        updateFullscreenVisibilityIfNeeded()
+        if showIfHidden && wasConfigHidden && hiddenByFullscreen == prevHiddenByFS {
+            applyVisibility()
+        } else if cardOpen {
+            repositionCardPanel()
+        }
+        return origin
     }
 
     private func setupPanels() {
         let sz = petWindowSize()
-        let screenFrame = preferredInitialScreen().visibleFrame
-        let defaultX = screenFrame.maxX - sz.width - 36
-        let defaultY = screenFrame.minY + min(260, screenFrame.height * 0.16)
-        let origin = NSPoint(x: config.posX ?? Double(defaultX), y: config.posY ?? Double(defaultY))
+        let defaultOrigin = defaultPetOrigin(for: sz)
+        let rawOrigin = NSPoint(x: config.posX ?? defaultOrigin.x, y: config.posY ?? defaultOrigin.y)
+        let rawFrame = NSRect(origin: rawOrigin, size: sz)
+        let origin = clampedPetOrigin(rawOrigin, size: sz)
+        let screens = NSScreen.screens
+        if (config.posX != nil || config.posY != nil), !screens.isEmpty,
+           !screens.contains(where: { !$0.frame.intersection(rawFrame).isEmpty }) {
+            savePetPosition(origin)
+        }
 
         petPanel = FloatingPanel(
             contentRect: NSRect(origin: origin, size: sz),
@@ -2834,8 +2943,14 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         workspaceObservers = [onActivate, onSpace]
 
         let onScreen = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.ensurePetWithinVisibleBounds(persist: false)
             self?.updateFullscreenVisibilityIfNeeded()
-            self?.reassertFrontIfNeeded(delayedRecheck: true)
+            self?.reassertFrontIfNeeded(delayedRecheck: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                self?.ensurePetWithinVisibleBounds(persist: false)
+                self?.updateFullscreenVisibilityIfNeeded()
+                self?.reassertFrontIfNeeded(delayedRecheck: false)
+            }
         }
         appObservers = [onScreen]
     }
@@ -3133,6 +3248,22 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
             }
             let resp = (try? JSONSerialization.data(withJSONObject: ["ok": true, "windowLevelMode": mode.rawValue, "windowLevel": appliedLevel])) ?? Data("{\"ok\":true}".utf8)
             return (200, resp)
+        }
+
+        if method == "POST" && path == "/reset-position" {
+            let result: (origin: NSPoint, visible: Bool) = DispatchQueue.main.sync {
+                let origin = self.resetPetPosition()
+                return (origin, self.config.visible && !self.hiddenByFullscreen)
+            }
+            let payload: [String: Any] = [
+                "ok": true,
+                "petOrigin": ["x": Double(result.origin.x), "y": Double(result.origin.y)],
+                "visible": result.visible
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+                return (500, Data("{\"ok\":false}".utf8))
+            }
+            return (200, data)
         }
 
         if method == "POST" && path == "/clear-alerts" {
@@ -5244,6 +5375,7 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
 
     private func applyVisibility() {
         if config.visible && !hiddenByFullscreen {
+            ensurePetWithinVisibleBounds(persist: false)
             applyWindowLevelMode(reassertFront: false)
             if resolvedWindowLevelMode().isAlwaysOnTop {
                 petPanel.orderFrontRegardless()
@@ -5375,6 +5507,10 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         resetScaleItem.target = self
         menu.addItem(resetScaleItem)
 
+        let resetPositionItem = NSMenuItem(title: "复位桌宠位置（回到右下角）", action: #selector(menuResetPosition), keyEquivalent: "")
+        resetPositionItem.target = self
+        menu.addItem(resetPositionItem)
+
         menu.addItem(.separator())
 
         let popUrgentItem = NSMenuItem(title: "待确认/报错时自动弹看板（完成后不弹）", action: #selector(menuToggleAutoPopUrgent), keyEquivalent: "")
@@ -5451,10 +5587,17 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
         let clamped = min(2.20, max(0.50, rawVal))
         let oldFrame = petPanel.frame
         config.scale = clamped
-        saveConfig(config)
         let newSz = petWindowSize()
-        let newOrigin = NSPoint(x: oldFrame.midX - newSz.width / 2, y: oldFrame.minY)
+        let proposed = NSPoint(x: oldFrame.midX - newSz.width / 2, y: oldFrame.minY)
+        let currentScreen = targetScreen(for: oldFrame, preferCursorScreen: false)
+        let newOrigin = currentScreen.map { clampedOrigin(proposed, size: newSz, inside: $0.visibleFrame) }
+            ?? clampedPetOrigin(proposed, size: newSz, preferCursorScreen: false)
         petPanel.setFrame(NSRect(origin: newOrigin, size: newSz), display: true)
+        if config.posX != nil || config.posY != nil {
+            savePetPosition(petPanel.frame.origin)
+        } else {
+            saveConfig(config)
+        }
         petView.frame = NSRect(origin: .zero, size: newSz)
         syncPetVisuals(force: true)
         scaleValueLabel?.stringValue = "\(Int(round(clamped * 100)))%"
@@ -5467,6 +5610,10 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
 
     @objc private func menuResetScale() {
         setScale(1.0)
+    }
+
+    @objc private func menuResetPosition() {
+        resetPetPosition()
     }
 
     @objc private func menuToggleAutoPopUrgent() {
