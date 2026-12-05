@@ -11,21 +11,22 @@
  *   node ./scripts/pet-ctl.mjs sync
  *   node ./scripts/pet-ctl.mjs reload
  *   node ./scripts/pet-ctl.mjs launch
- *   node ./scripts/pet-ctl.mjs ghosts <status|on|off|config> [options]
+ *   node ./scripts/pet-ctl.mjs ghosts <status|on|off|config|hub> [options]
+ *   node ./scripts/pet-ctl.mjs frontends <status|desktop-auto-start> [on|off]
  */
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { composerGhostsCli } from './composer-ghosts.mjs';
+import { getHubStatus, getSupportDir, readJson, writePrivateJson } from './ghost-hub.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const APP_BUNDLE = path.join(PLUGIN_ROOT, 'app', 'DeskPet.app');
-const SUPPORT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'DeskPet');
+const SUPPORT_DIR = getSupportDir();
 const SKINS_DIR = path.join(SUPPORT_DIR, 'skins');
 const CONFIG_PATH = path.join(SUPPORT_DIR, 'config.json');
 const TOKEN_PATH = path.join(SUPPORT_DIR, 'bridge-token');
@@ -115,7 +116,29 @@ function listLocalSkins() {
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
   if (cmd === 'ghosts') {
-    process.exitCode = composerGhostsCli(args);
+    process.exitCode = await composerGhostsCli(args);
+    return;
+  }
+
+  if (cmd === 'frontends') {
+    const file = path.join(SUPPORT_DIR, 'frontends.json');
+    const saved = readJson(file);
+    const overrides = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+    const ghosts = readJson(path.join(SUPPORT_DIR, 'composer-ghosts.json'));
+    if (args.length === 2 && args[0] === 'desktop-auto-start' && ['on', 'off'].includes(args[1])) {
+      overrides.desktopAutoStart = args[1] === 'on';
+      fs.mkdirSync(SUPPORT_DIR, { recursive: true });
+      writePrivateJson(file, overrides);
+    } else if (args.length !== 1 || args[0] !== 'status') {
+      throw new Error('Usage: pet-ctl.mjs frontends status | desktop-auto-start <on|off>');
+    }
+    const desktopAutoStart = typeof overrides.desktopAutoStart === 'boolean'
+      ? overrides.desktopAutoStart : readJson(CONFIG_PATH)?.autoStart !== false;
+    const enabled = ghosts?.enabled === true;
+    const mode = ghosts?.mode ?? 'ambient';
+    const hub = mode === 'live' || fs.existsSync(path.join(SUPPORT_DIR, 'ghost-hub.pid'))
+      ? await getHubStatus({ supportDir: SUPPORT_DIR }) : { running: false };
+    console.log(JSON.stringify({ ok: true, desktopAutoStart, composerGhosts: { enabled, mode }, hub }, null, 2));
     return;
   }
 
@@ -303,7 +326,7 @@ async function main() {
     return;
   }
 
-  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | set-scale <scale> | reset-position (reset-pos) | sync | reload | launch | ghosts <status|on|off|config> [options]');
+  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | set-scale <scale> | reset-position (reset-pos) | sync | reload | launch | ghosts <status|on|off|config|hub> | frontends <status|desktop-auto-start>');
   process.exit(1);
 }
 

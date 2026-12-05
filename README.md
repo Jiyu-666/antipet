@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/Hook_Overhead-0_Tokens-10B981?style=for-the-badge" alt="0 Tokens" />
     <img src="https://img.shields.io/badge/License-MIT-7C3AED?style=for-the-badge" alt="MIT License" />
   </p>
-  <p><strong>Native macOS floating desktop companion, zero-token context advisor &amp; lightweight composer pixel ghosts for Antigravity parallel workflows.</strong></p>
+  <p><strong>Native macOS Desktop Pet and Live Composer Ghosts with shared task state and a zero-token context advisor for Antigravity.</strong></p>
   <p>面向 Antigravity 多任务并行的原生 macOS 桌面伴侣、零 Token 上下文顾问与轻量输入框像素幽灵插件。</p>
 </div>
 
@@ -40,21 +40,25 @@ When running multiple Antigravity conversations, `/btw` side threads, and multi-
 1. **Blocked or finished threads go unnoticed**: A background session stops to ask a confirmation question or finishes its run while you are focused in another window.
 2. **Silent context & quota burn**: Even when a model has a 512K window and the bottom usage ring still looks green, crossing 150K–300K tokens or resuming cold after 5 minutes silently inflates token cost—or worse, over-provisioned/mismatched model tiers get flagged without understanding Teamwork/research context.
 
-**Antipet** puts a lightweight native macOS desktop pet (`DeskPet.swift`) on your screen that tracks every active conversation in real time, lets you jump straight into any thread with one click, and runs a zero-token local advisor hook—all while remaining **strictly read-only**.
+**Antipet** tracks Antigravity conversations in a native macOS desktop pet, interactive composer ghosts, or both. Either frontend can jump to a conversation and show advice from the zero-token local advisor.
 
 ---
 
 ## Architecture / 工作原理
 
+**Option 3 · Shared Core + Dual Parallel Frontends · Native macOS Desktop Pet || Live Composer Ghosts**
+
 ```mermaid
 flowchart LR
-    A["Antigravity IDE<br/>(Lifecycle Hooks)"] -->|"Pre/PostToolUse, Stop<br/>(always returns allow)"| B["hook-bridge.mjs<br/>(Node.js)"]
-    A -->|"SessionStart / Stop"| C["advise_context.py<br/>(0-Token Markdown + Telemetry)"]
-    B -->|"127.0.0.1:47921/state<br/>X-DeskPet-Token"| D["DeskPet.app<br/>(Native SwiftUI/AppKit)"]
-    C -->|"127.0.0.1:47921/advisor"| D
-    E[("SQLite + Transcripts<br/>(Read-Only Local Truth)")] -.->|"5s Reconcile Sync"| D
-    D -->|"macOS Accessibility<br/>Zero-Flash Click-to-Jump"| A
+    A["Antigravity lifecycle hooks"] --> B["State bridge + zero-token advisor"]
+    B -->|"State and advisor · 47921"| D["Native macOS Desktop Pet"]
+    B -->|"State and advisor · 47922"| H["Ghost Hub"]
+    D -->|"Authoritative task list when online"| H
+    E[("Annotations + SQLite")] -.->|"Standalone reconciliation"| H
+    H -->|"Authenticated snapshots · SSE"| G["Live Composer Ghosts"]
 ```
+
+Each frontend can run independently. With DeskPet online, the hub uses its live task list so alerts cleared in DeskPet disappear from the composer too. In standalone mode the hub uses its own hook state, local annotations, and read-only SQLite summaries when available on Node 22.13+. The hub pauses polling when the last composer stream disconnects.
 
 ---
 
@@ -79,22 +83,24 @@ flowchart LR
 - **`hatch-pet-skin`**: List, hot-switch, import transparent PNG / animated GIF / multi-state packs (`idle`, `working`, `alert`, `error`, `done`, `sleep`), or generate new custom skins cleanly outside the repo.
 
 ### 4. Optional Composer Pixel Ghosts / 可选输入框像素幽灵
-- **Zero-rebuild composer companion**: Floats 1–5 crisp 16×16 pixel ghosts (`top-edge` or `inside`) along Antigravity's input box via `chuanban-antigravity-theme-patch` (`user/custom.css` + `user/custom.js`) without recompiling `DeskPet.app` or touching macOS Accessibility permissions.
-- **State-reactive & fanless-Mac friendly**: Glows cyan with a subtle pixel spark while the agent is actively running, uses pure GPU-compositor CSS transforms (no JS `requestAnimationFrame` loops), and freezes animations immediately when the window goes hidden or `prefers-reduced-motion` is enabled.
+- **Ambient**: Shows 1–5 click-through pixel ghosts with local working-state effects. This is the default on a fresh install and uses no daemon or network.
+- **Live**: Shows one interactive ghost per visible task, with an overflow list, context advisor cards, and click-to-jump. A ready alert clears after navigation is confirmed. The composer distinguishes a connected idle hub from an offline hub.
 - **Safe fenced install & rollback**: Managed idempotently via `node scripts/pet-ctl.mjs ghosts on|off|status|config`, preserving all other custom CSS/JS rules byte-for-byte with atomic writes and automatic rollback on failure.
 
-### 5. Strictly Read-Only Security Design / 严格只读安全设计
+### 5. Local Security / 本地安全
 - Every `PreToolUse` / `PreInvocation` hook unconditionally returns allow and **never blocks or modifies tool approval rules**.
 - Local HTTP bridge binds strictly to `127.0.0.1:47921` protected by a per-user random `bridge-token` (`0600`).
-- Local state reconciler reads Antigravity SQLite/transcripts strictly in read-only mode (`SQLITE_OPEN_READONLY` / `mode=ro`).
+- Ghost Hub binds to IPv4 loopback on a separate port. It checks `Host` and `Origin` and keeps separate `0600` control and UI tokens. Theme-patch receives only the UI token, scoped to snapshots, events, and dismissals.
+- The hub writes its own state files. DeskPet retains sole write access to its task, advisor, and dismissal state. Before forwarding a dismiss, the hub checks the task against DeskPet's live status. The signed Desktop Pet endpoint accepts an ID-only dismiss, so a state change between the status check and the dismiss request remains possible.
 
 ---
 
 ## Requirements / 环境要求
 
-- **macOS** (Apple Silicon or Intel) with **Xcode Command Line Tools** (`swiftc`)
 - **Python 3.10+** and **Node.js 18+**
 - **Antigravity IDE**
+- **Native Desktop Pet** requires macOS (Apple Silicon or Intel). Xcode Command Line Tools are needed to build the native app from source.
+- **Composer Ghosts** can run on its own where Antigravity and the theme-patch user extension are available.
 
 ---
 
@@ -132,25 +138,36 @@ On first launch, macOS requires Accessibility permission for click-to-jump and A
 | Custom skins directory | `~/Library/Application Support/DeskPet/skins/` |
 | Runtime config & state | `~/Library/Application Support/DeskPet/config.json` |
 | Skin & live CLI helper | `node scripts/pet-ctl.mjs status \| skins \| set-skin <id>` |
-| Composer Ghosts CLI & config | `node scripts/pet-ctl.mjs ghosts on \| off \| status \| config` (`~/Library/Application Support/DeskPet/composer-ghosts.json`) |
+| Composer Ghosts CLI & config | `node scripts/pet-ctl.mjs ghosts on \| off \| status \| config \| hub` (`~/Library/Application Support/DeskPet/composer-ghosts.json`) |
 | On-demand advisor checkup | `python3 scripts/advise_context.py --inspect <conversationId> --json` |
 
 ---
 
 ## Optional Composer Ghosts / 输入框像素幽灵
 
-Composer Ghosts adds lightweight, click-through pixel ghosts to the Antigravity composer (replicating Antipet's built-in `16×16` pixel-ghost sprite). It starts disabled and requires `chuanban-antigravity-theme-patch` with `~/.gemini/antigravity/theme-patch/user` and both `customCss` / `customJs` enabled. Enabling or tuning it requires **no `DeskPet.app` rebuild** and keeps your macOS Accessibility signature intact.
+Composer Ghosts starts disabled. Both modes require `chuanban-antigravity-theme-patch` with `customCss` and `customJs` enabled under `~/.gemini/antigravity/theme-patch/user`. Live mode requires the workbench to allow authenticated loopback requests. Its overlay carries the same positioning classes as the ambient overlay so theme-patch leaves it out of the composer tray styling. Installation preserves existing custom CSS and JS and requires no rebuild of the signed app.
 
-输入框像素幽灵为可选轻量挂件，默认关闭，通过主题补丁的用户扩展层热重载生效（2.5 秒内即时更新），无需重新编译桌宠应用，也不影响一键跳转的辅助功能授权。
+Run the commands for your preferred setup from the plugin directory.
 
 ```bash
-node scripts/pet-ctl.mjs ghosts on
-node scripts/pet-ctl.mjs ghosts status
-node scripts/pet-ctl.mjs ghosts config --count 4 --placement top-edge --motion active --size 24 --opacity 0.90
+# Desktop-only
 node scripts/pet-ctl.mjs ghosts off
+node scripts/pet-ctl.mjs frontends desktop-auto-start on
+node scripts/pet-ctl.mjs launch
+
+# Composer-Ghosts-only (quit DeskPet if it is running)
+node scripts/pet-ctl.mjs frontends desktop-auto-start off
+node scripts/pet-ctl.mjs ghosts on --mode live
+
+# Dual
+node scripts/pet-ctl.mjs frontends desktop-auto-start on
+node scripts/pet-ctl.mjs ghosts on --mode live
+node scripts/pet-ctl.mjs launch
 ```
 
-Both `on` and `config` accept `--count` (`1–5`, default `3`), `--placement` (`top-edge` default or `inside`), `--motion` (`calm` default, `active`, or `still`), `--size` (`16–32` px, default `22`), and `--opacity` (`0.2–1.0`, default `0.92`). `config` persists preferences even while disabled and hot-refreshes immediately when enabled; `off` strips only the fenced Antipet blocks while preserving all other user styles verbatim.
+Use `ghosts on --mode ambient` for the original decorative ghosts. Both modes accept `--placement top-edge|inside`, `--motion calm|active|still`, `--size 16–32`, and `--opacity 0.2–1.0`. Set ambient sprite count with `--count 1–5`. For live mode, use `--max-ghosts 1–6` (default 5), `--hide-when-idle true|false` (default false), and `--port 1025–65535` (default 47922, separate from the Desktop Pet port).
+
+`ghosts config` saves preferences and refreshes installed blocks. `ghosts off` disables hook-driven hub startup, removes the fenced blocks, and stops the hub. Use `ghosts hub start|stop|status` for daemon control and `frontends status` to inspect the setup. The desktop autostart override lives in `frontends.json` and takes precedence over Swift's `config.json`.
 
 ---
 
@@ -163,7 +180,7 @@ python3 -m unittest discover -s tests -v
 
 Run the Composer Ghosts Node test suite:
 ```bash
-node --test tests/test_composer_ghosts.mjs
+node --test tests/test_composer_ghosts.mjs tests/test_ghost_hub.mjs
 ```
 
 Syntax/typecheck Swift app without overwriting your signed bundle:

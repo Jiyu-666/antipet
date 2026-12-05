@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import re
@@ -880,6 +881,48 @@ def push_to_deskpet(payload: dict[str, Any], timeout_sec: float = 0.15) -> bool:
         return False
 
 
+def push_to_ghost_hub(payload: dict[str, Any], timeout_sec: float = 0.22) -> bool:
+    override = os.environ.get("ANTIPET_SUPPORT_DIR")
+    support_dir = Path(override) if override else get_deskpet_support_dir()
+    try:
+        cfg = json.loads((support_dir / "composer-ghosts.json").read_text(encoding="utf-8"))
+        if cfg.get("enabled") is not True or cfg.get("mode") != "live":
+            return False
+        port = cfg.get("port", 47922)
+        token = (support_dir / "hub-control-token").read_text(encoding="utf-8").strip()
+        if type(port) is not int or not 1025 <= port <= 65535 or not re.fullmatch(r"[0-9a-f]{48}", token):
+            return False
+        try:
+            desktop_port = int(json.loads((support_dir / "config.json").read_text(encoding="utf-8")).get("port", 47921))
+        except (OSError, ValueError, TypeError, AttributeError):
+            desktop_port = 47921
+        if port == (desktop_port if 1025 <= desktop_port <= 65535 else 47921):
+            return False
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(timeout_sec, 0.045))
+        try:
+            conn.request("GET", "/health")
+            with conn.getresponse() as resp:
+                if not 200 <= resp.status < 300:
+                    return False
+                health = resp.read(4097)
+                if len(health) > 4096 or json.loads(health).get("service") != "antipet-ghost-hub":
+                    return False
+            conn.timeout = timeout_sec
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout_sec)
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            conn.request("POST", "/advisor", body, {
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Antipet-Token": token,
+            })
+            with conn.getresponse() as resp:
+                return 200 <= resp.status < 300
+        finally:
+            conn.close()
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+
+
 def log_event(plugin_data_dir: Path, payload: dict[str, Any]) -> None:
     try:
         plugin_data_dir.mkdir(parents=True, exist_ok=True)
@@ -933,36 +976,31 @@ def run_hook() -> None:
 
     model_rec = recommend_model_tier(metrics, is_btw=conv_info["is_btw"], conv_info=conv_info)
 
-    # Push live metrics to DeskPet whenever a newer step has context usage (even mid-turn)
-    last_pushed_step = int(state.get("last_pushed_step") or -1)
-    if conv_id and metrics["ctx"] > 0 and (metrics["step_index"] != last_pushed_step or force_report):
-        snap_payload = build_pet_snapshot(conv_id, metrics, conv_info, model_rec, triggers=[])
-        push_to_deskpet(snap_payload)
-        state["last_pushed_step"] = metrics["step_index"]
-
-    if not metrics["is_final_reply"] and not force_report:
-        save_state(state_path, state)
-        print("{}")
-        return
-
+    step = metrics["step_index"]
     last_step = int(state.get("last_step_index") or -1)
-    if metrics["step_index"] > 0 and metrics["step_index"] == last_step and not force_report:
-        print("{}")
-        return
+    md = None
+    triggers = state.get("last_advice_triggers", []) if step == last_step else []
+    destinations = (("last_pushed_step", push_to_deskpet), ("last_pushed_hub_step", push_to_ghost_hub))
+    if force_report or (metrics["is_final_reply"] and (step <= 0 or step != last_step)):
+        md, state, triggers = evaluate_advice(
+            metrics=metrics, conv_info=conv_info, state=state, force_report=force_report,
+        )
+        state["last_step_index"] = step
+        state["last_advice_triggers"] = triggers
+        state["updated_at"] = int(time.time())
+        if triggers:
+            # A final advisor note supersedes the preliminary payload for the same step.
+            for key, _ in destinations:
+                if state.get(key) == step:
+                    state.pop(key)
 
-    md, new_state, triggers = evaluate_advice(
-        metrics=metrics,
-        conv_info=conv_info,
-        state=state,
-        force_report=force_report,
-    )
-    new_state["last_step_index"] = metrics["step_index"]
-    new_state["updated_at"] = int(time.time())
-    save_state(state_path, new_state)
-
-    if conv_id and metrics["ctx"] > 0 and triggers:
+    if conv_id and metrics["ctx"] > 0:
         snap_payload = build_pet_snapshot(conv_id, metrics, conv_info, model_rec, triggers=triggers)
-        push_to_deskpet(snap_payload)
+        snap_payload["updatedAtMs"] = time.time_ns() // 1_000_000
+        for key, push in destinations:
+            if (state.get(key) != step or force_report) and push(snap_payload):
+                state[key] = step
+    save_state(state_path, state)
 
     if not md:
         print("{}")

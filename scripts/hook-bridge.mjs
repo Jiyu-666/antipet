@@ -12,12 +12,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getSupportDir, liveHubPort, postHubState } from './ghost-hub.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const APP_BUNDLE = path.join(PLUGIN_ROOT, 'app', 'DeskPet.app');
 const APP_BINARY = path.join(APP_BUNDLE, 'Contents', 'MacOS', 'DeskPet');
-const SUPPORT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'DeskPet');
+const SUPPORT_DIR = getSupportDir();
 const AGY_ANNOTATIONS_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'annotations');
 const CONFIG_PATH = path.join(SUPPORT_DIR, 'config.json');
 const TOKEN_PATH = path.join(SUPPORT_DIR, 'bridge-token');
@@ -89,6 +90,8 @@ function getPort() {
 }
 
 function isAutoStartEnabled() {
+  const frontends = readJsonSafe(path.join(SUPPORT_DIR, 'frontends.json'), {});
+  if (typeof frontends?.desktopAutoStart === 'boolean') return frontends.desktopAutoStart;
   const cfg = readJsonSafe(CONFIG_PATH, {});
   return cfg?.autoStart !== false;
 }
@@ -514,7 +517,16 @@ async function postStateWithAutoStart(port, payload, token, eventName) {
   return false;
 }
 
+async function feedGhostHub(update, eventName) {
+  const port = liveHubPort(SUPPORT_DIR);
+  if (!port) return;
+  const canStart = ['SessionStart', 'PreInvocation', 'Stop'].includes(eventName);
+  const payload = update && { ...update, updatedAtMs: update.updatedAtMs ?? Date.now() };
+  if (payload || canStart) await postHubState(SUPPORT_DIR, port, payload, { startIfUnoccupied: canStart });
+}
+
 async function main() {
+  const receivedAt = Date.now();
   let payload = {};
   try {
     const raw = await readStdin();
@@ -526,6 +538,7 @@ async function main() {
   const eventName = CLI_EVENT || payload.hookEventName || '';
   const conversationId = String(payload.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   if (!conversationId) {
+    await feedGhostHub(null, eventName);
     emitHookOutput(eventName);
     return;
   }
@@ -542,7 +555,7 @@ async function main() {
     if (cacheEntryChanged(prevEntry, cache[conversationId], Date.now())) {
       writeJsonSafe(CACHE_PATH, cache);
     }
-    await httpPost(port, '/state', {
+    const removal = {
       conversationId,
       project: ctx.project,
       title: ctx.title,
@@ -551,7 +564,11 @@ async function main() {
       state: 'idle',
       detail: '',
       event: eventName
-    }, token, 220);
+    };
+    await Promise.all([
+      httpPost(port, '/state', removal, token, 220),
+      feedGhostHub({ ...removal, updatedAtMs: receivedAt }, eventName)
+    ]);
     emitHookOutput(eventName);
     return;
   }
@@ -561,6 +578,7 @@ async function main() {
     if (cacheEntryChanged(prevEntry, cache[conversationId], Date.now())) {
       writeJsonSafe(CACHE_PATH, cache);
     }
+    await feedGhostHub(null, eventName);
     emitHookOutput(eventName);
     return;
   }
@@ -757,7 +775,10 @@ async function main() {
     update.isBtw = Boolean(ctx.isBtw);
     update.parentId = ctx.parentId || '';
     update.parentTitle = ctx.parentTitle || '';
-    await postStateWithAutoStart(port, update, token, eventName);
+    await Promise.all([
+      postStateWithAutoStart(port, update, token, eventName),
+      feedGhostHub({ ...update, updatedAtMs: receivedAt }, eventName)
+    ]);
   }
 
   emitHookOutput(eventName);
