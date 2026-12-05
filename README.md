@@ -30,9 +30,18 @@ Antipet uses a **Shared Core + Dual Parallel Frontends** architecture. Both fron
 
 ## Preview / 界面预览
 
+### Mode 1 · Native macOS Desktop Pet / 原生桌面宠物模式
+
 <div align="center">
-  <img src="assets/card-preview.png" width="92%" alt="Antipet Floating Card & Status Pill Preview" />
+  <img src="assets/card-preview.png" width="92%" alt="Antipet Native macOS Desktop Pet Floating Card Preview" />
   <p><em>Native macOS floating frosted task card with live Main / BTW tabs, token pills, actionable context warnings, and one-click Accessibility jump.</em></p>
+</div>
+
+### Mode 2 · Live Interactive Composer Ghosts / 实时输入框对话幽灵模式
+
+<div align="center">
+  <img src="assets/composer-ghosts-preview.png" width="92%" alt="Antipet Live Interactive Composer Ghosts Preview" />
+  <p><em>Live 1-to-1 pixel ghosts perched along the Antigravity composer bar — state-colored micro-animations, hover context-advisor cards, +N overflow, BTW support, and one-click conversation jump.</em></p>
 </div>
 
 ---
