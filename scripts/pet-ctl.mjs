@@ -11,6 +11,7 @@
  *   node ./scripts/pet-ctl.mjs sync
  *   node ./scripts/pet-ctl.mjs reload
  *   node ./scripts/pet-ctl.mjs launch
+ *   node ./scripts/pet-ctl.mjs ghosts <status|on|off|config> [options]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -19,6 +20,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { composerGhostsCli } from './composer-ghosts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -111,7 +113,13 @@ function listLocalSkins() {
 }
 
 async function main() {
-  const [cmd, arg1, arg2] = process.argv.slice(2);
+  const [cmd, ...args] = process.argv.slice(2);
+  if (cmd === 'ghosts') {
+    process.exitCode = composerGhostsCli(args);
+    return;
+  }
+
+  const [arg1, arg2] = args;
   fs.mkdirSync(SKINS_DIR, { recursive: true });
 
   if (cmd === 'skins') {
@@ -295,7 +303,7 @@ async function main() {
     return;
   }
 
-  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | reset-position (reset-pos) | reload | launch');
+  console.error('Commands: status | skins | import <path> [name] | set-skin <id> | set-scale <scale> | reset-position (reset-pos) | sync | reload | launch | ghosts <status|on|off|config> [options]');
   process.exit(1);
 }
 

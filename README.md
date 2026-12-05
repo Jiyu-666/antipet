@@ -8,8 +8,8 @@
     <img src="https://img.shields.io/badge/Hook_Overhead-0_Tokens-10B981?style=for-the-badge" alt="0 Tokens" />
     <img src="https://img.shields.io/badge/License-MIT-7C3AED?style=for-the-badge" alt="MIT License" />
   </p>
-  <p><strong>Native macOS floating desktop companion &amp; zero-token context advisor for Antigravity parallel workflows.</strong></p>
-  <p>面向 Antigravity 多任务并行的原生 macOS 桌面伴侣与零 Token 消耗上下文顾问插件。</p>
+  <p><strong>Native macOS floating desktop companion, zero-token context advisor &amp; lightweight composer pixel ghosts for Antigravity parallel workflows.</strong></p>
+  <p>面向 Antigravity 多任务并行的原生 macOS 桌面伴侣、零 Token 上下文顾问与轻量输入框像素幽灵插件。</p>
 </div>
 
 ---
@@ -78,7 +78,12 @@ flowchart LR
 - **`conversation-handoff`**: Say 「生成交接卡」 to distill a compact ≤30-line handoff card before starting a clean session, or 「体检当前对话」 / 「我现在该用什么模型档位」 for an on-demand health check via `advise_context.py --inspect`.
 - **`hatch-pet-skin`**: List, hot-switch, import transparent PNG / animated GIF / multi-state packs (`idle`, `working`, `alert`, `error`, `done`, `sleep`), or generate new custom skins cleanly outside the repo.
 
-### 4. Strictly Read-Only Security Design / 严格只读安全设计
+### 4. Optional Composer Pixel Ghosts / 可选输入框像素幽灵
+- **Zero-rebuild composer companion**: Floats 1–5 crisp 16×16 pixel ghosts (`top-edge` or `inside`) along Antigravity's input box via `chuanban-antigravity-theme-patch` (`user/custom.css` + `user/custom.js`) without recompiling `DeskPet.app` or touching macOS Accessibility permissions.
+- **State-reactive & fanless-Mac friendly**: Glows cyan with a subtle pixel spark while the agent is actively running, uses pure GPU-compositor CSS transforms (no JS `requestAnimationFrame` loops), and freezes animations immediately when the window goes hidden or `prefers-reduced-motion` is enabled.
+- **Safe fenced install & rollback**: Managed idempotently via `node scripts/pet-ctl.mjs ghosts on|off|status|config`, preserving all other custom CSS/JS rules byte-for-byte with atomic writes and automatic rollback on failure.
+
+### 5. Strictly Read-Only Security Design / 严格只读安全设计
 - Every `PreToolUse` / `PreInvocation` hook unconditionally returns allow and **never blocks or modifies tool approval rules**.
 - Local HTTP bridge binds strictly to `127.0.0.1:47921` protected by a per-user random `bridge-token` (`0600`).
 - Local state reconciler reads Antigravity SQLite/transcripts strictly in read-only mode (`SQLITE_OPEN_READONLY` / `mode=ro`).
@@ -127,7 +132,25 @@ On first launch, macOS requires Accessibility permission for click-to-jump and A
 | Custom skins directory | `~/Library/Application Support/DeskPet/skins/` |
 | Runtime config & state | `~/Library/Application Support/DeskPet/config.json` |
 | Skin & live CLI helper | `node scripts/pet-ctl.mjs status \| skins \| set-skin <id>` |
+| Composer Ghosts CLI & config | `node scripts/pet-ctl.mjs ghosts on \| off \| status \| config` (`~/Library/Application Support/DeskPet/composer-ghosts.json`) |
 | On-demand advisor checkup | `python3 scripts/advise_context.py --inspect <conversationId> --json` |
+
+---
+
+## Optional Composer Ghosts / 输入框像素幽灵
+
+Composer Ghosts adds lightweight, click-through pixel ghosts to the Antigravity composer (replicating Antipet's built-in `16×16` pixel-ghost sprite). It starts disabled and requires `chuanban-antigravity-theme-patch` with `~/.gemini/antigravity/theme-patch/user` and both `customCss` / `customJs` enabled. Enabling or tuning it requires **no `DeskPet.app` rebuild** and keeps your macOS Accessibility signature intact.
+
+输入框像素幽灵为可选轻量挂件，默认关闭，通过主题补丁的用户扩展层热重载生效（2.5 秒内即时更新），无需重新编译桌宠应用，也不影响一键跳转的辅助功能授权。
+
+```bash
+node scripts/pet-ctl.mjs ghosts on
+node scripts/pet-ctl.mjs ghosts status
+node scripts/pet-ctl.mjs ghosts config --count 4 --placement top-edge --motion active --size 24 --opacity 0.90
+node scripts/pet-ctl.mjs ghosts off
+```
+
+Both `on` and `config` accept `--count` (`1–5`, default `3`), `--placement` (`top-edge` default or `inside`), `--motion` (`calm` default, `active`, or `still`), `--size` (`16–32` px, default `22`), and `--opacity` (`0.2–1.0`, default `0.92`). `config` persists preferences even while disabled and hot-refreshes immediately when enabled; `off` strips only the fenced Antipet blocks while preserving all other user styles verbatim.
 
 ---
 
@@ -136,6 +159,11 @@ On first launch, macOS requires Accessibility permission for click-to-jump and A
 Run the Python advisor test suite:
 ```bash
 python3 -m unittest discover -s tests -v
+```
+
+Run the Composer Ghosts Node test suite:
+```bash
+node --test tests/test_composer_ghosts.mjs
 ```
 
 Syntax/typecheck Swift app without overwriting your signed bundle:
