@@ -216,12 +216,16 @@
     track.ghosts.set(key, ghost);
     track.overlay.append(lane);
     if (task) {
-      addCardControls(ghost.listeners, trigger, (focus) => taskCard(ghost, ghost.task, focus), true);
+      addCardControls(ghost.listeners, trigger, (focus) => taskCard(ghost, ghost.task, focus), false);
       listen(ghost.listeners, trigger, 'click', () => {
         if (ghost.exitTimer !== undefined || now() < (ghost.suppressClickUntil ?? 0)) return;
         cancelOpen();
-        closeCard();
-        jump(ghost.task, track.pane);
+        if (anchor === trigger && popover && !popover.hidden) {
+          closeCard();
+          jump(ghost.task, track.pane);
+        } else {
+          taskCard(ghost, ghost.task, false);
+        }
       });
     } else if (interactive) {
       listen(ghost.listeners, trigger, 'click', () => {
@@ -1281,9 +1285,6 @@
       popover = node('div', 'antipet-ghost-popover');
       popover.id = 'antipet-ghost-popover';
       popover.setAttribute('role', 'group');
-      listen(cardListeners, popover, 'mouseenter', () => clearTimeout(hideTimer));
-      listen(cardListeners, popover, 'mouseleave', scheduleClose);
-      listen(cardListeners, popover, 'focusout', scheduleClose);
       document.body.append(popover);
     }
     if (anchor !== trigger) anchor?.setAttribute('aria-expanded', 'false');
@@ -1461,13 +1462,21 @@
     if (note) content.push(node('div', 'antipet-ghost-note', note));
     const hide = button('antipet-ghost-dismiss', '×');
     hide.setAttribute('aria-label', '清除提醒');
-    listen(cardItems, hide, 'click', () => {
+    listen(cardItems, hide, 'click', (event) => {
+      event.stopPropagation();
       trigger.focus();
       closeCard();
       void dismissWithHop(task);
     });
-    content.push(node('div', 'antipet-ghost-hint', '点击幽灵打开对话'), hide);
+    content.push(node('div', 'antipet-ghost-hint', '再次点击幽灵或卡片跳转对话'), hide);
     openCard(trigger, task.title, content, focus);
+    popover.dataset.kind = 'task';
+    listen(cardItems, popover, 'click', (event) => {
+      if (event.target?.closest?.('.antipet-ghost-dismiss')) return;
+      if (ghost.exitTimer !== undefined) return;
+      closeCard();
+      jump(task, ghost.track?.pane ?? document);
+    });
   }
 
   function addCardControls(scope, trigger, open, hover) {
@@ -1489,9 +1498,9 @@
       };
       listen(scope, trigger, 'mouseenter', scheduleOpen);
       listen(scope, trigger, 'focus', scheduleOpen);
+      listen(scope, trigger, 'mouseleave', () => { cancelOpen(); scheduleClose(); });
+      listen(scope, trigger, 'blur', () => { cancelOpen(); scheduleClose(); });
     }
-    listen(scope, trigger, 'mouseleave', () => { cancelOpen(); scheduleClose(); });
-    listen(scope, trigger, 'blur', () => { cancelOpen(); scheduleClose(); });
     listen(scope, trigger, 'keydown', (event) => {
       if (event.key !== 'ArrowDown') return;
       event.preventDefault();
@@ -1561,6 +1570,7 @@
           return item;
         });
         openCard(trigger, '更多对话', options);
+        popover.dataset.kind = 'overflow';
         if (focus) (options.find((item) => item.dataset.cid === cid) ?? options[0])?.focus();
       };
       track.openOverflow = open;
@@ -1956,6 +1966,7 @@
     listen(listeners, document, 'focusin', (event) => {
       const ed = findEditable(event.target);
       if (ed) {
+        if (anchor && !popover?.contains(event.target)) closeCard();
         activeEditable = ed;
         refreshAvoidance();
       } else if (activeEditable) {

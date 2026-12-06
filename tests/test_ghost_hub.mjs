@@ -890,8 +890,9 @@ test('live composer shares a stream and safely renders tasks, overflow, and conf
   assert.equal(running.dataset.state, 'running');
 
   ready.dispatchEvent(new Event('mouseenter'));
+  browser.advance(400);
   assert.equal(document.querySelector('.antipet-ghost-popover'), null);
-  browser.advance(260);
+  ready.click();
   const card = document.querySelector('.antipet-ghost-popover');
   assert.equal(card.parentElement, document.body);
   assert.equal(card.querySelector('.antipet-ghost-title').textContent, untrusted);
@@ -901,7 +902,6 @@ test('live composer shares a stream and safely renders tasks, overflow, and conf
   assert.equal(card.style.top, '42px');
   assert.ok(Number.parseInt(card.style.top, 10) > ready.getBoundingClientRect().bottom);
   ready.dispatchEvent(new Event('mouseleave'));
-  card.dispatchEvent(new Event('mouseenter'));
   browser.advance(150);
   assert.equal(card.hidden, false);
 
@@ -911,12 +911,17 @@ test('live composer shares a stream and safely renders tasks, overflow, and conf
   const navigations = [];
   window.location.pathname = '/';
   window.__ag_navigate_to_conversation = (cid) => navigations.push(cid);
+  // First click opens card for ready; second click jumps.
+  ready.click();
+  assert.deepEqual(navigations, []);
   ready.click();
   browser.advance(600);
   assert.deepEqual(navigations, [low]);
   assert.deepEqual(dismissals, []);
   delete window.__ag_navigate_to_conversation;
-  overlay.querySelector('[data-cid="' + low + '"]').click();
+  const readyBtn = overlay.querySelector('[data-cid="' + low + '"]');
+  readyBtn.click();
+  readyBtn.click();
   assert.equal(window.location.pathname, '/c/' + low);
   browser.advance(80);
   assert.deepEqual(dismissals, []);

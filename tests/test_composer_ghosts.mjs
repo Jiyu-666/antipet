@@ -674,7 +674,7 @@ test('live reconciliation preserves sprites, position, focus, and overflow acros
   assert.equal(trigger.parentElement.dataset.phase, undefined);
   assert.equal(idle.isConnected, false);
   trigger.focus();
-  browser.advance(260);
+  trigger.click();
   const card = browser.document.querySelector('.antipet-ghost-popover');
   const oldX = ghostX(trigger);
   await browser.snapshot([two, { ...one, state: 'needs_input', title: 'Updated' }, extra,
@@ -746,8 +746,7 @@ test('popover dismiss fades the card and hops even when SSE removal precedes the
   await browser.snapshot([task]);
   browser.advance(400);
   const trigger = ghostButton(browser.overlay(), task.conversationId);
-  browser.fire(trigger, 'mouseenter');
-  browser.advance(260);
+  trigger.click();
   const card = browser.document.querySelector('.antipet-ghost-popover');
   assert.equal(card.hidden, false);
   assert.equal(card.dataset.phase, 'open');
@@ -781,8 +780,7 @@ test('a pending dismissal uses a normal exit when the ghost moves into overflow'
   const trigger = ghostButton(overlay, task.conversationId);
   let resolve;
   browser.setDismiss(() => new Promise((done) => { resolve = done; }));
-  browser.fire(trigger, 'mouseenter');
-  browser.advance(260);
+  trigger.click();
   browser.document.querySelector('.antipet-ghost-dismiss').click();
   assert.equal(browser.dismissals.length, 1);
 
@@ -803,6 +801,10 @@ test('ready click navigates synchronously and hops only after confirmed arrival 
   const trigger = ghostButton(browser.overlay(), task.conversationId);
   const nav = [];
   browser.window.__ag_navigate_to_conversation = (id) => nav.push(id);
+  // First click opens card; second click jumps synchronously.
+  trigger.click();
+  assert.deepEqual(nav, []);
+  assert.equal(browser.document.querySelector('.antipet-ghost-popover').hidden, false);
   trigger.click();
   assert.deepEqual(nav, [task.conversationId]);
   browser.advance(80);
@@ -822,8 +824,7 @@ test('ready click navigates synchronously and hops only after confirmed arrival 
   browser.advance(450);
   assert.equal(trigger.isConnected, true);
   browser.setDismiss(async () => ({ ok: true, json: async () => ({ dismissed: false }) }));
-  browser.fire(trigger, 'mouseenter');
-  browser.advance(260);
+  trigger.click();
   browser.document.querySelector('.antipet-ghost-dismiss').click();
   await new Promise(setImmediate);
   assert.equal(trigger.isConnected, true);
@@ -892,14 +893,16 @@ test('pointer approach brakes roaming, tracks gaze, and keeps the open card atta
   browser.fire(browser.document, 'pointermove', { clientX: 100 + x + 7, clientY: 111 });
   browser.fire(trigger, 'mouseenter');
   browser.advance(440);
-  const card = browser.document.querySelector('.antipet-ghost-popover');
+  assert.equal(browser.document.querySelector('.antipet-ghost-popover'), null);
   assert.ok(Math.abs(ghostX(trigger) - x) < 4);
   assert.equal(trigger.parentElement.dataset.hovered, '1');
   assert.equal(ghostEye(trigger, 'look-x'), '1');
+  trigger.click();
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  assert.equal(card.hidden, false);
   assert.equal(card.style.left, 100 + ghostX(trigger) - 70 + 'px');
-  browser.fire(trigger, 'mouseleave');
+  browser.fire(browser.document, 'pointerdown', { target: browser.document.body });
   browser.fire(browser.window, 'blur');
-  browser.advance(140);
   assert.equal(card.dataset.phase, 'exit');
   browser.advance(600);
   assert.equal(card.hidden, true);
@@ -921,8 +924,7 @@ test('animation frames measure the popover only when its ghost anchor changes re
   assert.notEqual(ghostX(trigger), start);
   assert.equal(measure.callCount(), 0);
 
-  browser.fire(trigger, 'mouseenter');
-  browser.advance(260);
+  trigger.click();
   measure.resetCalls();
   const movingX = ghostX(trigger);
   browser.advance(16);
@@ -1027,7 +1029,11 @@ test('task context menus poke while task left click jumps and idle or ambient cl
   live.window.__ag_navigate_to_conversation = (id) => nav.push(id);
   assert.equal(live.fire(trigger, 'contextmenu').defaultPrevented, true);
   assert.ok(ghostEmote(trigger));
+  assert.equal(live.document.querySelector('.antipet-ghost-popover'), null);
   assert.deepEqual(nav, []);
+  trigger.click();
+  assert.deepEqual(nav, []);
+  assert.equal(live.document.querySelector('.antipet-ghost-popover').hidden, false);
   trigger.click();
   assert.deepEqual(nav, [task.conversationId]);
   const ambient = animatedBrowser(t, { count: 1 });
@@ -1131,13 +1137,12 @@ test('unmount and cleanup release every listener, animation frame, timer, and li
   assert.equal(browser.listeners.has(split), false);
   const readyTrigger = ghostButton(overlay, ready.conversationId);
   const errorTrigger = ghostButton(overlay, error.conversationId);
-  browser.fire(errorTrigger, 'mouseenter');
-  browser.advance(260);
+  errorTrigger.click();
   const card = browser.document.querySelector('.antipet-ghost-popover');
-  browser.fire(errorTrigger, 'mouseleave');
   browser.fire(browser.first, 'input');
   browser.fire(readyTrigger, 'contextmenu');
   browser.window.__ag_navigate_to_conversation = () => {};
+  readyTrigger.click();
   readyTrigger.click();
   const stream = browser.streams[0];
   stream.controller.error(new Error('offline'));
@@ -1219,10 +1224,11 @@ test('current conversation ghosts soft-fade out, hide from overflow, show idle, 
   const lane = trigger.parentElement;
   assert.ok(overlay.querySelector('.antipet-ghost-overflow-btn'));
 
-  // Clicking a running ghost navigates and softly fades it out on arrival.
+  // Clicking a running ghost opens card, second click navigates and softly fades it out on arrival.
   browser.window.__ag_navigate_to_conversation = (id) => {
     browser.window.location.pathname = '/c/' + id;
   };
+  trigger.click();
   trigger.click();
   assert.equal(lane.dataset.phase, 'self-fade');
   assert.equal(trigger.disabled, true);
@@ -1259,7 +1265,7 @@ test('current conversation ghosts soft-fade out, hide from overflow, show idle, 
   assert.equal(overlay.querySelector('.antipet-ghost-overflow-btn').textContent, '+1');
 });
 
-test('hover card delays open (260ms, 120ms switch) and sets content-aware backdrop opacity', async (t) => {
+test('hover never opens card; click opens with content-aware backdrop and second click or card click jumps', async (t) => {
   const browser = animatedBrowser(t, { mode: 'live' });
   const overlay = browser.overlay();
   const one = ghostTask('aaaaaaaa', 'running', 'One');
@@ -1267,35 +1273,35 @@ test('hover card delays open (260ms, 120ms switch) and sets content-aware backdr
   await browser.snapshot([one, two]);
   const trigA = ghostButton(overlay, one.conversationId);
   const trigB = ghostButton(overlay, two.conversationId);
+  const nav = [];
+  browser.window.__ag_navigate_to_conversation = (id) => nav.push(id);
 
-  // Hover then leave before 260ms cancels opening.
+  // Hovering or right-clicking interacts without opening a popover card.
   browser.fire(trigA, 'mouseenter');
-  browser.advance(200);
+  browser.advance(600);
   assert.equal(browser.document.querySelector('.antipet-ghost-popover'), null);
-  browser.fire(trigA, 'mouseleave');
-  browser.advance(200);
+  browser.fire(trigA, 'contextmenu');
+  browser.advance(300);
   assert.equal(browser.document.querySelector('.antipet-ghost-popover'), null);
+  assert.deepEqual(nav, []);
 
-  // Open on empty page -> backdrop="clear".
-  browser.fire(trigA, 'mouseenter');
-  browser.advance(259);
-  assert.equal(browser.document.querySelector('.antipet-ghost-popover'), null);
-  browser.advance(1);
+  // First left-click opens on empty page -> backdrop="clear" without jumping yet.
+  trigA.click();
   const card = browser.document.querySelector('.antipet-ghost-popover');
   assert.equal(card.hidden, false);
   assert.equal(card.dataset.backdrop, 'clear');
+  assert.equal(card.querySelector('.antipet-ghost-title').textContent, 'One');
+  assert.deepEqual(nav, []);
 
-  // Switch to another ghost while open -> opens in 120ms; visible page content -> backdrop="busy".
+  // Clicking a different ghost switches the open card; visible page content -> backdrop="busy".
   const prose = browser.document.createElement('div');
   prose.className = 'prose';
   prose.textContent = 'Model response content';
   browser.document.body.append(prose);
-  browser.fire(trigB, 'mouseenter');
-  browser.advance(119);
-  assert.equal(card.querySelector('.antipet-ghost-title').textContent, 'One');
-  browser.advance(1);
+  trigB.click();
   assert.equal(card.querySelector('.antipet-ghost-title').textContent, 'Two');
   assert.equal(card.dataset.backdrop, 'busy');
+  assert.deepEqual(nav, []);
 
   // Non-empty composer text -> backdrop="composing".
   const editor = browser.document.createElement('textarea');
@@ -1303,6 +1309,19 @@ test('hover card delays open (260ms, 120ms switch) and sets content-aware backdr
   browser.first.append(editor);
   await browser.snapshot([{ ...one }, { ...two, title: 'Two Updated' }]);
   assert.equal(card.dataset.backdrop, 'composing');
+
+  // Second left-click on the same ghost jumps and closes the card.
+  trigB.click();
+  assert.deepEqual(nav, [two.conversationId]);
+  assert.equal(card.dataset.phase, 'exit');
+  browser.advance(200);
+  assert.equal(card.hidden, true);
+
+  // Clicking the opened task card body also jumps.
+  trigA.click();
+  assert.equal(card.hidden, false);
+  card.click();
+  assert.deepEqual(nav, [two.conversationId, one.conversationId]);
 });
 
 test('typing avoidance dims overlay for composer and external question inputs and dodges caret X', async (t) => {
@@ -1391,7 +1410,9 @@ test('drag-and-drop moves carrier past 6px threshold, suppresses click, and supp
   assert.equal(browser.document.querySelector('.antipet-ghost-carrier'), null);
   browser.fire(browser.document, 'pointerup', { pointerId: 1, clientX: 203, clientY: 112 });
   trigger.click();
+  trigger.click();
   assert.deepEqual(nav, [task.conversationId]);
+  browser.advance(200);
 
   // Drag >= 6px with fly-back return.
   browser.window.__antipetGhostReturnMode = 'fly';
@@ -1403,9 +1424,10 @@ test('drag-and-drop moves carrier past 6px threshold, suppresses click, and supp
   assert.equal(flyCarrier.dataset.state, 'running');
   assert.match(flyCarrier.style.transform, /translate3d\(/);
   browser.fire(browser.document, 'pointerup', { pointerId: 2, clientX: 250, clientY: 60 });
-  // Trailing click is suppressed right after drag.
+  // Trailing click is suppressed right after drag (neither opens card nor jumps).
   trigger.click();
   assert.equal(nav.length, 1);
+  assert.equal(browser.document.querySelector('.antipet-ghost-popover').hidden, true);
   browser.advance(1200);
   assert.equal(flyCarrier.isConnected, false);
   assert.equal(lane.dataset.dragging, undefined);

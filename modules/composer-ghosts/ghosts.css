@@ -674,6 +674,10 @@ html[data-antipet-hidden="1"] .antipet-composer-ghosts * { animation-play-state:
 
 .antipet-ghost-popover[hidden] { display: none !important; }
 
+.antipet-ghost-popover[data-kind="task"]:not([hidden]) {
+  cursor: pointer;
+}
+
 .antipet-ghost-popover .antipet-ghost-title { font-weight: 650; }
 
 .antipet-ghost-popover .antipet-ghost-meta {
