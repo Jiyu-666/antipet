@@ -736,7 +736,7 @@ async function main() {
         isSubagent: false,
         parentId: ctx.parentId,
         state: 'background',
-        detail: '后台任务仍在运行',
+        detail: '长期挂起中',
         event: eventName
       };
     } else if (cache[conversationId].pendingReview) {

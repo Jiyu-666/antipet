@@ -2,9 +2,10 @@
   window.__antipetComposerGhostsCleanup?.();
 
   const injected = '__ANTIPET_GHOSTS_CONFIG__';
-  const { count, placement, motion, size, opacity } = typeof injected === 'string'
-    ? { count: 3, placement: 'top-edge', motion: 'calm', size: 22, opacity: 0.92 }
+  const { count, placement, motion, size, opacity, snow } = typeof injected === 'string'
+    ? { count: 3, placement: 'top-edge', motion: 'calm', size: 22, opacity: 0.92, snow: false }
     : injected;
+  const snowEnabled = snow === true;
   const composerSelector = '#antigravity\\.agentSidePanelInputBox, .surface-composer';
   const overlaySelector = '[data-antipet-ghosts="1"]';
   const svgNamespace = 'http://www.w3.org/2000/svg';
@@ -47,8 +48,13 @@
     }
   });
 
+  function isSnowActive(track) {
+    return snowEnabled || Boolean(track?.composer?.querySelector?.('[data-testid="holiday-snow-overlay"]')
+      || document.querySelector?.('[data-testid="holiday-snow-overlay"]'));
+  }
+
   function createOverlay(composer) {
-    const overlay = node('div', 'antipet-composer-ghosts pointer-events-none absolute inset-0');
+    const overlay = node('nav', 'antipet-composer-ghosts pointer-events-none absolute inset-0');
     if (live) {
       overlay.dataset.mode = 'live';
       overlay.setAttribute('role', 'region');
@@ -65,7 +71,23 @@
     overlay.style.setProperty('--ghost-size', size + 'px');
     overlay.style.setProperty('--ghost-opacity', String(opacity));
 
-    const track = { overlay, ghosts: new Map(), pairs: new Map(), listeners: [], extra: [] };
+    const track = { composer, overlay, ghosts: new Map(), pairs: new Map(), listeners: [], extra: [] };
+    if (snowEnabled) {
+      const snowLayer = node('div', 'antipet-snow-layer');
+      snowLayer.setAttribute('aria-hidden', 'true');
+      for (let i = 0; i < 12; i += 1) {
+        const flake = node('span', 'antipet-snowflake');
+        flake.style.setProperty('--flake-x', ((i * 8.3 + (i % 3) * 2.1) % 96 + 2).toFixed(1) + '%');
+        flake.style.setProperty('--flake-size', (2 + (i % 3)) + 'px');
+        flake.style.setProperty('--flake-dur', (4.5 + ((i * 1.7) % 5.0)).toFixed(2) + 's');
+        flake.style.setProperty('--flake-delay', (-((i * 1.37) % 8.5)).toFixed(2) + 's');
+        flake.style.setProperty('--flake-sway', ((i % 2 ? 1 : -1) * (4 + (i % 4) * 2)) + 'px');
+        snowLayer.append(flake);
+      }
+      track.snowLayer = snowLayer;
+      overlay.append(snowLayer);
+    }
+    track.snowActive = isSnowActive(track);
     if (typeof ResizeObserver === 'function') {
       track.resizeObserver = new ResizeObserver(() => {
         track.bounds = undefined;
@@ -80,7 +102,6 @@
         typing(track);
       }
     });
-    for (let i = 0; !live && i < count; i += 1) makeGhost(track, 'ambient:' + i, 'ambient');
     return track;
   }
 
@@ -113,13 +134,18 @@
   let anchor;
   let fadingAnchor;
   let hideTimer;
+  let openTimer;
   let cardFadeTimer;
+  let avoidClearTimer;
+  let activeEditable = null;
+  let lastTypedAt = -Infinity;
+  const activeDrags = new Set();
   const pendingJumps = new Set();
   const dismissRequests = new Set();
   const interactiveDismissals = new Map();
   const status = {
     needs_input: ['待确认', '?'], error: ['报错', '×'], ready: ['已完成', '✓'],
-    running: ['运行中', ''], background: ['后台', '☾'], idle: ['待机', 'Zz']
+    running: ['运行中', ''], background: ['挂起', '☾'], idle: ['待机', 'Zz']
   };
   const sidebar = '[data-testid="conversation-row-sidebar"]';
   const selectedRow = sidebar + '[data-selected="true"]';
@@ -153,7 +179,7 @@
   const personalities = {
     ambient: { speed: 15, rest: 0.9, sleepy: true },
     idle: { speed: 12, rest: 0.95, sleepy: true },
-    background: { speed: 17, rest: 0.82, sleepy: true },
+    background: { speed: 11, rest: 0.9, sleepy: true, tired: true, shy: true },
     running: { speed: 41, rest: 0.28 },
     ready: { speed: 28, rest: 0.53 },
     needs_input: { speed: 37, rest: 0.64, alert: true },
@@ -176,7 +202,7 @@
     trigger.append(reaction);
     lane.append(trigger);
     const phaseMs = random(0, 18000);
-    const ghost = { key, lane, trigger, reaction, spark, phaseMs, state, listeners: [], speed: 0, brake: 1, gaze: {} };
+    const ghost = { key, track, lane, trigger, reaction, bob, spark, phaseMs, state, listeners: [], speed: 0, brake: 1, gaze: {} };
     lane.dataset.state = trigger.dataset.state = state;
     if (animate()) {
       lane.dataset.phase = 'enter';
@@ -192,20 +218,251 @@
     if (task) {
       addCardControls(ghost.listeners, trigger, (focus) => taskCard(ghost, ghost.task, focus), true);
       listen(ghost.listeners, trigger, 'click', () => {
-        if (ghost.exitTimer !== undefined) return;
+        if (ghost.exitTimer !== undefined || now() < (ghost.suppressClickUntil ?? 0)) return;
+        cancelOpen();
         closeCard();
         jump(ghost.task, track.pane);
       });
     } else if (interactive) {
-      listen(ghost.listeners, trigger, 'click', () => poke(ghost));
+      listen(ghost.listeners, trigger, 'click', () => {
+        if (now() < (ghost.suppressClickUntil ?? 0)) return;
+        poke(ghost);
+      });
     }
     if (interactive) {
+      listen(ghost.listeners, trigger, 'mouseenter', () => { shakeOffSnow(ghost); });
+      listen(ghost.listeners, trigger, 'pointerdown', (event) => {
+        if (event.button === 2) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (event.button !== 0 || !animate() || ghost.exitTimer !== undefined
+            || trigger.disabled || ghost.lane.dataset.dragging === '1') {
+          return;
+        }
+        beginDrag(ghost, event);
+      });
       listen(ghost.listeners, trigger, 'contextmenu', (event) => {
         event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        suppressCustomContextMenu();
         poke(ghost);
       });
     }
     return ghost;
+  }
+
+  function removeCustomContextMenus() {
+    (document.getElementById?.('ag-custom-context-menu') ?? document.querySelector?.('#ag-custom-context-menu'))?.remove();
+    (document.getElementById?.('ag-custom-context-submenu') ?? document.querySelector?.('#ag-custom-context-submenu'))?.remove();
+  }
+
+  function suppressCustomContextMenu() {
+    removeCustomContextMenus();
+    if (typeof queueMicrotask === 'function') queueMicrotask(removeCustomContextMenus);
+    else Promise.resolve().then(removeCustomContextMenus);
+  }
+
+  function setSnowHat(ghost, active) {
+    if (active) {
+      if (ghost.lane.dataset.snowHat === '1') return;
+      ghost.lane.dataset.snowHat = '1';
+      if (!ghost.snowCap) {
+        ghost.snowCap = node('span', 'antipet-ghost-snowcap');
+        ghost.snowCap.setAttribute('aria-hidden', 'true');
+        ghost.bob.append(ghost.snowCap);
+      }
+    } else {
+      delete ghost.lane.dataset.snowHat;
+      ghost.snowCap?.remove();
+      ghost.snowCap = undefined;
+    }
+  }
+
+  function shakeOffSnow(ghost) {
+    if (ghost.lane.dataset.snowHat !== '1') return false;
+    setSnowHat(ghost, false);
+    ghost.snowLookUntil = undefined;
+    ghost.nextSnowAt = now() + random(10000, 22000);
+    clearTimeout(ghost.snowShakeTimer);
+    ghost.lane.dataset.snowShake = ghost.lane.dataset.snowShake === '1' ? '2' : '1';
+    ghost.snowShakeTimer = setTimeout(() => { delete ghost.lane.dataset.snowShake; }, 420);
+    emote(ghost, 'snow', 780);
+    return true;
+  }
+
+  function createCarrier(ghost) {
+    const carrier = node('div', 'antipet-ghost-carrier');
+    carrier.dataset.state = ghost.state;
+    if (ghost.task?.isBtw) carrier.dataset.btw = '1';
+    const carrierSize = ghost.track?.spriteSize || size;
+    carrier.style.setProperty('--ghost-size', carrierSize + 'px');
+    carrier.style.setProperty('--ghost-opacity', String(opacity));
+    carrier.dataset.size = String(carrierSize);
+    const reaction = node('div', 'antipet-ghost-reaction');
+    const aurora = ghost.reaction.style.getPropertyValue?.('--antipet-ghost-aurora')
+      || ghost.reaction.style.get?.('--antipet-ghost-aurora');
+    if (aurora) reaction.style.setProperty('--antipet-ghost-aurora', aurora);
+    const bob = node('div', 'antipet-ghost-bob');
+    bob.append(sprite.cloneNode(true));
+    reaction.append(bob);
+    carrier.append(reaction);
+    if (ghost.badge) {
+      const badge = node('span', ghost.badge.className, ghost.badge.textContent);
+      carrier.append(badge);
+    }
+    return carrier;
+  }
+
+  function positionCarrier(carrier, x, y, tiltDeg, lookX, lookY) {
+    const carrierSize = Number.parseFloat(carrier.dataset.size) || size;
+    carrier.style.transform = `translate3d(${(x - carrierSize / 2).toFixed(2)}px, ${(y - carrierSize / 2).toFixed(2)}px, 0) rotate(${tiltDeg.toFixed(1)}deg)`;
+    carrier.style.setProperty('--ghost-look-x', String(lookX || 0));
+    carrier.style.setProperty('--ghost-look-y', String(lookY || 0));
+  }
+
+  function beginDrag(ghost, downEvent) {
+    const startX = downEvent.clientX;
+    const startY = downEvent.clientY;
+    const pointerId = downEvent.pointerId;
+    let lastX = startX;
+    let curX = startX;
+    let curY = startY;
+    let active = false;
+    let carrier = null;
+    let returnRaf;
+    let returnTimer;
+    const dragScope = [];
+
+    const entry = {
+      ghost,
+      cancel() {
+        unlisten(dragScope);
+        if (returnRaf !== undefined) window.cancelAnimationFrame?.(returnRaf);
+        if (returnTimer !== undefined) clearTimeout(returnTimer);
+        returnRaf = returnTimer = undefined;
+        carrier?.remove();
+        carrier = null;
+        delete ghost.lane.dataset.dragging;
+        activeDrags.delete(entry);
+      }
+    };
+    activeDrags.add(entry);
+
+    const matchesPointer = (e) => pointerId === undefined || e.pointerId === undefined || e.pointerId === pointerId;
+    const onMove = (event) => {
+      if (!matchesPointer(event)) return;
+      const dxStart = event.clientX - startX;
+      const dyStart = event.clientY - startY;
+      if (!active) {
+        if (Math.hypot(dxStart, dyStart) < 6) return;
+        active = true;
+        cancelOpen();
+        closeCard(true);
+        shakeOffSnow(ghost);
+        ghost.lane.dataset.dragging = '1';
+        carrier = createCarrier(ghost);
+        document.body.append(carrier);
+      }
+      const vx = event.clientX - lastX;
+      const dyMove = event.clientY - curY;
+      lastX = event.clientX;
+      curX = event.clientX;
+      curY = event.clientY;
+      positionCarrier(carrier, curX, curY, clamp(vx * 0.9, -18, 18), Math.sign(vx), Math.sign(dyMove));
+    };
+
+    const onUp = (event) => {
+      if (!matchesPointer(event)) return;
+      unlisten(dragScope);
+      if (!active) {
+        activeDrags.delete(entry);
+        return;
+      }
+      ghost.suppressClickUntil = now() + 350;
+      const targetCenter = () => {
+        const lr = ghost.lane.getBoundingClientRect?.();
+        if (lr && lr.width > 0 && lr.height > 0) {
+          return { x: lr.left + lr.width / 2, y: lr.top + lr.height / 2 };
+        }
+        const or = ghost.track?.overlay.getBoundingClientRect?.();
+        return {
+          x: (or?.left ?? 0) + (ghost.x ?? (or?.width ?? 100) / 2),
+          y: (or?.top ?? 0) + (or?.height ?? 22) / 2
+        };
+      };
+      const dest = targetCenter();
+      const dist = Math.hypot(dest.x - curX, dest.y - curY);
+      const override = ghost.nextReturnMode ?? window.__antipetGhostReturnMode;
+      ghost.nextReturnMode = undefined;
+      const mode = override === 'fly' || override === 'fade'
+        ? override
+        : (Math.random() < (dist <= 300 ? 0.65 : 0.4) ? 'fly' : 'fade');
+
+      if (mode === 'fade' || !animate()) {
+        carrier.dataset.phase = 'teleport-out';
+        const outEmote = node('span', 'antipet-ghost-emote');
+        outEmote.dataset.kind = ghost.track?.snowActive ? 'snow' : 'sparkle';
+        outEmote.setAttribute('aria-hidden', 'true');
+        carrier.append(outEmote);
+        returnTimer = setTimeout(() => {
+          returnTimer = undefined;
+          carrier?.remove();
+          carrier = null;
+          delete ghost.lane.dataset.dragging;
+          activeDrags.delete(entry);
+          if (ghost.lane.isConnected && ghost.exitTimer === undefined) {
+            ghost.lane.dataset.phase = 'enter';
+            const retEmote = personalities[ghost.state]?.shy ? 'blush' : (Math.random() < 0.5 ? 'heart' : 'sparkle');
+            emote(ghost, retEmote, 650);
+          }
+        }, 280);
+        return;
+      }
+
+      const startFlyX = curX;
+      const startFlyY = curY;
+      const duration = clamp(dist * 2.2, 580, 1150);
+      const arcLift = Math.min(70, Math.max(24, dist * 0.22));
+      const startedAt = now();
+      const stepFly = (ts) => {
+        returnRaf = undefined;
+        if (!activeDrags.has(entry) || !ghost.lane.isConnected || ghost.exitTimer !== undefined) {
+          entry.cancel();
+          return;
+        }
+        const t = clamp(((Number.isFinite(ts) ? ts : now()) - startedAt) / duration, 0, 1);
+        const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        const liveDest = targetCenter();
+        const ctrlX = (startFlyX + liveDest.x) / 2;
+        const ctrlY = Math.min(startFlyY, liveDest.y) - arcLift;
+        const oneMinus = 1 - ease;
+        const bx = oneMinus * oneMinus * startFlyX + 2 * oneMinus * ease * ctrlX + ease * ease * liveDest.x;
+        const by = oneMinus * oneMinus * startFlyY + 2 * oneMinus * ease * ctrlY + ease * ease * liveDest.y
+          - Math.sin(t * Math.PI * 3) * 2.5 * (1 - t);
+        const tilt = clamp((liveDest.x - bx) * 0.08, -14, 14) * (1 - t);
+        positionCarrier(carrier, bx, by, tilt, Math.sign(liveDest.x - bx), Math.sign(liveDest.y - by));
+        if (t < 1) {
+          returnRaf = window.requestAnimationFrame(stepFly);
+        } else {
+          carrier?.remove();
+          carrier = null;
+          delete ghost.lane.dataset.dragging;
+          activeDrags.delete(entry);
+          clearTimeout(ghost.pokeTimer);
+          ghost.lane.dataset.poke = ghost.lane.dataset.poke === '1' ? '2' : '1';
+          ghost.pokeTimer = setTimeout(() => { delete ghost.lane.dataset.poke; }, 650);
+          emote(ghost, personalities[ghost.state]?.shy ? 'blush' : 'sparkle', 650);
+        }
+      };
+      returnRaf = window.requestAnimationFrame(stepFly);
+    };
+
+    listen(dragScope, document, 'pointermove', onMove, { passive: true });
+    listen(dragScope, document, 'pointerup', onUp);
+    listen(dragScope, document, 'pointercancel', onUp);
   }
 
   function clearEmote(ghost) {
@@ -229,7 +486,14 @@
     clearTimeout(ghost.pokeTimer);
     // Alternate identical keyframes so fast repeat pokes restart the reaction.
     ghost.lane.dataset.poke = ghost.lane.dataset.poke === '1' ? '2' : '1';
-    emote(ghost, Math.random() < 0.65 ? 'heart' : 'sparkle', 650);
+    if (!shakeOffSnow(ghost)) {
+      const kind = personalities[ghost.state]?.shy
+        ? (Math.random() < 0.7 ? 'blush' : 'heart')
+        : ghost.track?.snowActive
+          ? (Math.random() < 0.4 ? 'heart' : Math.random() < 0.5 ? 'sparkle' : 'snow')
+          : (Math.random() < 0.65 ? 'heart' : 'sparkle');
+      emote(ghost, kind, 650);
+    }
     ghost.pokeTimer = setTimeout(() => { delete ghost.lane.dataset.poke; }, 650);
   }
 
@@ -252,7 +516,10 @@
   }
 
   function eyes(ghost, x, y, closed = false) {
-    const scale = closed ? 0.1 : personalities[ghost.state].sleepy ? 0.55 : 1;
+    const p = personalities[ghost.state];
+    const scale = closed ? 0.1
+      : p.tired ? (ghost.lane.dataset.hovered === '1' ? 0.62 : 0.42)
+      : p.sleepy ? 0.55 : 1;
     for (const [name, value] of [['look-x', x], ['look-y', y], ['eye-scale-y', scale]]) {
       if (ghost.gaze[name] === value) continue;
       ghost.gaze[name] = value;
@@ -261,9 +528,15 @@
   }
 
   function removeGhost(track, ghost) {
+    for (const entry of [...activeDrags]) {
+      if (entry.ghost === ghost) entry.cancel();
+    }
     clearTimeout(ghost.exitTimer);
     clearTimeout(ghost.pokeTimer);
+    clearTimeout(ghost.snowShakeTimer);
     clearEmote(ghost);
+    ghost.snowCap?.remove();
+    ghost.snowCap = undefined;
     unlisten(ghost.listeners);
     ghost.lane.remove();
     track.ghosts.delete(ghost.key);
@@ -274,6 +547,9 @@
 
   function exitGhost(track, ghost, kind) {
     if (ghost.exitTimer !== undefined) return;
+    for (const entry of [...activeDrags]) {
+      if (entry.ghost === ghost) entry.cancel();
+    }
     if (anchor === ghost.trigger) closeCard();
     if (!animate()) {
       removeGhost(track, ghost);
@@ -414,6 +690,10 @@
     }
     const typingNow = track.overlay.dataset.typing === '1';
     const workingNow = track.overlay.dataset.state === 'working';
+    const hasAvoid = track.avoidX !== undefined && track.avoidX >= 0 && track.avoidX <= width;
+    const avoidMin = hasAvoid ? track.avoidX - 46 : 0;
+    const avoidMax = hasAvoid ? track.avoidX + 46 : 0;
+    const inAvoidZone = (x) => hasAvoid && x >= avoidMin && x <= avoidMax;
     const centerY = placement === 'inside' ? box.top + box.height / 2 : box.bottom - 5 - spriteSize / 2;
     const pointerNear = Boolean(pointer
       && pointer.x >= box.left - 48 && pointer.x <= box.left + width + 48
@@ -428,12 +708,26 @@
       const dy = pointer ? pointer.y - centerY : 0;
       const distance = pointer ? Math.hypot(dx, dy) : Infinity;
       const hovered = distance <= spriteSize / 2 + 3;
+      const shyNear = Boolean(personality.shy && !hovered && distance < 56);
+      if (hovered && !ghost.wasHovered) {
+        shakeOffSnow(ghost);
+        if (personality.shy && time >= (ghost.nextBlushAt ?? 0)) {
+          emote(ghost, 'blush', 760);
+          ghost.nextBlushAt = time + 6000;
+        }
+      }
+      ghost.wasHovered = hovered;
+      ghost.shyNear = shyNear;
+      ghost.shyDx = dx;
       const stopDistance = spriteSize / 2 + 5;
       const brake = anchor === ghost.trigger ? 0 : clamp((distance - stopDistance) / (36 - stopDistance), 0, 1);
       ghost.brake += (brake - ghost.brake) * Math.min(1, dt * 16);
       if (hovered) {
         if (!ghost.lane.dataset.hovered) ghost.lane.dataset.hovered = '1';
       } else if (ghost.lane.dataset.hovered) delete ghost.lane.dataset.hovered;
+      if (shyNear) {
+        if (!ghost.lane.dataset.shy) ghost.lane.dataset.shy = '1';
+      } else if (ghost.lane.dataset.shy) delete ghost.lane.dataset.shy;
       const meeting = ghost.encounterUntil > time;
       if (personality.alert) ghost.target = alertTargets.get(ghost);
       else if (!meeting) {
@@ -450,9 +744,48 @@
           ghost.target = undefined;
           ghost.restUntil = time + (Math.random() < personality.rest ? random(1200, 3500) : 0);
         }
+        if (hasAvoid && ghost.brake > 0.5 && anchor !== ghost.trigger
+            && (inAvoidZone(ghost.x) || (ghost.target !== undefined && inAvoidZone(ghost.target)))) {
+          const leftRoom = avoidMin - left;
+          const rightRoom = right - avoidMax;
+          const goLeft = ghost.x <= track.avoidX ? leftRoom >= 12 : rightRoom < 12 && leftRoom >= 12;
+          if (goLeft) {
+            ghost.target = clamp(avoidMin - random(8, 28), left, avoidMin);
+            ghost.restUntil = undefined;
+          } else if (rightRoom >= 12) {
+            ghost.target = clamp(avoidMax + random(8, 28), avoidMax, right);
+            ghost.restUntil = undefined;
+          }
+        }
         if (ghost.target === undefined && !(ghost.restUntil > time)) {
           const half = (left + right) / 2;
-          ghost.target = ghost.x < half ? random(half, right) : random(left, half);
+          let nextTarget = ghost.x < half ? random(half, right) : random(left, half);
+          if (hasAvoid && inAvoidZone(nextTarget)) {
+            const leftRoom = avoidMin - left;
+            const rightRoom = right - avoidMax;
+            if (leftRoom >= 12 && (rightRoom < 12 || (ghost.x <= track.avoidX && leftRoom >= rightRoom))) {
+              nextTarget = random(left, avoidMin);
+            } else if (rightRoom >= 12) {
+              nextTarget = random(avoidMax, right);
+            }
+          }
+          ghost.target = nextTarget;
+        }
+      }
+      if (track.snowActive && ghost.exitTimer === undefined && ghost.lane.dataset.dragging !== '1') {
+        ghost.nextSnowAt ??= time + random(10000, 22000);
+        if (ghost.lane.dataset.snowHat !== '1' && time >= ghost.nextSnowAt) {
+          setSnowHat(ghost, true);
+          emote(ghost, 'snow', 780);
+          ghost.snowLookUntil = time + 900;
+          ghost.nextSnowAt = time + random(10000, 22000);
+        }
+      }
+      if (personality.tired && ghost.exitTimer === undefined && ghost.lane.dataset.dragging !== '1') {
+        ghost.nextZzzAt ??= time + random(9000, 18000);
+        if (!hovered && !shyNear && !typingNow && Math.abs(ghost.speed) < 1 && !ghost.emote && time >= ghost.nextZzzAt) {
+          emote(ghost, 'zzz', 1100);
+          ghost.nextZzzAt = time + random(14000, 26000);
         }
       }
       const target = clamp(ghost.target ?? ghost.x, left, right);
@@ -464,11 +797,15 @@
       ghost.speed += (targetSpeed - ghost.speed) * damp;
       if (Math.abs(targetSpeed) < 0.25 && Math.abs(ghost.speed) < 0.35) ghost.speed = 0;
       ghost.x = clamp(ghost.x + 0.5 * (prevSpeed + ghost.speed) * physicsDt, left, right);
-      if (time >= ghost.blinkAt + 120) ghost.blinkAt = time + random(3200, 6500);
-      const blink = time >= ghost.blinkAt && time < ghost.blinkAt + 120;
-      if (blink) nextWake = Math.min(nextWake, Math.max(16, ghost.blinkAt + 120 - time));
+      const blinkDur = personality.tired ? 210 : 120;
+      if (time >= ghost.blinkAt + blinkDur) {
+        ghost.blinkAt = time + (personality.tired ? random(2600, 5200) : random(3200, 6500));
+      }
+      const blink = time >= ghost.blinkAt && time < ghost.blinkAt + blinkDur;
+      if (blink) nextWake = Math.min(nextWake, Math.max(16, ghost.blinkAt + blinkDur - time));
       else nextWake = Math.min(nextWake, Math.max(16, ghost.blinkAt - time));
       if (ghost.restUntil > time) nextWake = Math.min(nextWake, Math.max(16, ghost.restUntil - time));
+      if (ghost.snowLookUntil > time) nextWake = Math.min(nextWake, Math.max(16, ghost.snowLookUntil - time));
       if (meeting) {
         moving = true;
         nextWake = Math.min(nextWake, Math.max(16, ghost.encounterUntil - time));
@@ -477,9 +814,15 @@
         moving = true;
         if (anchor === ghost.trigger) interactive = true;
       }
-      eyes(ghost, distance < 36 ? Math.sign(Math.trunc(dx / 3)) : meeting ? ghost.encounterLook
-        : Math.abs(ghost.speed) > 2 ? Math.sign(ghost.speed) : 0,
-      typingNow ? 1 : distance < 36 ? Math.sign(Math.trunc(dy / 5)) : 0, blink);
+      const lookY = ghost.snowLookUntil > time ? -1
+        : shyNear ? 1
+        : typingNow ? 1
+        : distance < 36 ? Math.sign(Math.trunc(dy / 5)) : 0;
+      const lookX = shyNear ? (dx === 0 ? 0 : -Math.sign(dx))
+        : distance < 36 ? Math.sign(Math.trunc(dx / 3))
+        : meeting ? ghost.encounterLook
+        : Math.abs(ghost.speed) > 2 ? Math.sign(ghost.speed) : 0;
+      eyes(ghost, lookX, lookY, blink);
     }
     separate(ghosts, gap, left, right);
     encounters(track, ghosts, gap, left, right, time);
@@ -535,7 +878,7 @@
       const renderTime = shouldGlide ? time + glideMs : time;
       const basePeriod = ghost.state === 'running' ? 3800
         : ghost.state === 'ready' ? 4100
-        : ghost.state === 'background' ? 6000 : 5200;
+        : ghost.state === 'background' ? 7400 : 5200;
       const period = motion === 'active' ? basePeriod * 0.75 : basePeriod;
       const phase = ((renderTime + ghost.phaseMs) % period) / period;
       let bobPx = 0;
@@ -554,6 +897,12 @@
           bobPx = -1 * (1 - k);
           tiltDeg = 4 * (1 - k);
         }
+      } else if (personalities[ghost.state]?.tired) {
+        const rawBob = 0.5 * (1 - Math.cos(2 * Math.PI * phase)) * 1.5;
+        bobPx = interactive || shouldGlide ? rawBob : Math.round(rawBob * 2) / 2;
+        tiltDeg = ghost.shyNear
+          ? (ghost.shyDx >= 0 ? -4.5 : 4.5)
+          : Math.sin(2 * Math.PI * phase) * 1.4;
       } else {
         const amp = ghost.state === 'ready' || (workingNow && isAmbient) ? -3 : -2;
         const rawBob = 0.5 * (1 - Math.cos(2 * Math.PI * phase)) * amp;
@@ -663,21 +1012,26 @@
     }
     if (motion === 'still' || reduced?.matches) {
       pointer = undefined;
+      for (const entry of [...activeDrags]) entry.cancel();
       if (fadingAnchor) hideCard();
       for (const track of mounted.values()) {
         delete track.overlay.dataset.roaming;
         for (const ghost of [...track.ghosts.values()]) {
           if (ghost.exitTimer !== undefined) removeGhost(track, ghost);
           else {
-            ghost.x = ghost.target = ghost.blinkAt = undefined;
+            ghost.x = ghost.target = ghost.blinkAt = ghost.snowLookUntil = ghost.nextSnowAt = undefined;
             ghost.speed = 0;
             ghost.brake = 1;
             ghost.lastX = ghost.lastTf = ghost.lastSpark = undefined;
             ghost.lane.style.transform = '';
             ghost.spark.style.opacity = '';
             ghost.spark.style.transform = '';
+            setSnowHat(ghost, false);
+            clearTimeout(ghost.snowShakeTimer);
+            delete ghost.lane.dataset.snowShake;
             delete ghost.lane.dataset.phase;
             delete ghost.lane.dataset.hovered;
+            delete ghost.lane.dataset.shy;
             delete ghost.lane.dataset.gliding;
             delete ghost.lane.dataset.positioned;
           }
@@ -699,6 +1053,11 @@
     track.overlay.remove();
   }
 
+  function cancelOpen() {
+    clearTimeout(openTimer);
+    openTimer = undefined;
+  }
+
   function hideCard() {
     clearTimeout(cardFadeTimer);
     fadingAnchor = undefined;
@@ -709,6 +1068,7 @@
   }
 
   function closeCard(immediate = false) {
+    cancelOpen();
     clearTimeout(hideTimer);
     if (immediate || !animate()) hideCard();
     else if (anchor) {
@@ -729,6 +1089,164 @@
     hideTimer = setTimeout(() => {
       if (!popover?.contains(document.activeElement)) closeCard();
     }, 140);
+  }
+
+  function findEditable(target) {
+    let el = target?.nodeType === 3 ? target.parentElement : target;
+    while (el && el !== document.body && el !== document.documentElement) {
+      if (el.matches?.('.antipet-composer-ghosts, .antipet-ghost-popover, .antipet-ghost-carrier')) return null;
+      const tag = el.tagName?.toLowerCase?.();
+      if (tag === 'textarea') return el;
+      if (tag === 'input') {
+        const type = (el.type || el.getAttribute?.('type') || 'text').toLowerCase();
+        if (!['hidden', 'checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes(type)) {
+          return el;
+        }
+      }
+      if (el.getAttribute?.('contenteditable') === 'true' || el.isContentEditable === true
+          || el.dataset?.lexicalEditor === 'true' || el.getAttribute?.('data-lexical-editor') === 'true') {
+        return el;
+      }
+      el = el.parentElement;
+    }
+    return null;
+  }
+
+  function findComposerAncestor(el) {
+    return el?.closest?.(composerSelector) ?? null;
+  }
+
+  function editableText(el) {
+    return typeof el?.value === 'string' ? el.value : (el?.textContent ?? '');
+  }
+
+  function measureCaretViewportX(el, edRect) {
+    if (!edRect) return undefined;
+    const edRight = edRect.right ?? (edRect.left + (edRect.width ?? 0));
+    const tag = el.tagName?.toLowerCase?.();
+    if (tag === 'input' || tag === 'textarea') {
+      const val = el.value ?? '';
+      const pos = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
+      const lineStart = val.lastIndexOf('\n', pos - 1) + 1;
+      const col = Math.max(0, pos - lineStart);
+      return clamp(edRect.left + 10 + col * 7.5, edRect.left, edRight);
+    }
+    const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const rects = range.getClientRects?.();
+      if (rects?.length) {
+        const r = rects[rects.length - 1];
+        if (Number.isFinite(r.left)) return clamp(r.left, edRect.left, edRight);
+      }
+      const br = range.getBoundingClientRect?.();
+      if (br && Number.isFinite(br.left) && br.left > 0) return clamp(br.left, edRect.left, edRight);
+    }
+    const line = editableText(el).split('\n').pop() ?? '';
+    return clamp(edRect.left + 10 + line.length * 7.5, edRect.left, edRight);
+  }
+
+  function clearTrackAvoidance(track) {
+    if (track.overlay.dataset.avoiding) delete track.overlay.dataset.avoiding;
+    track.avoidX = undefined;
+  }
+
+  function detectBackdrop() {
+    let hasComposerText = false;
+    let pane = document;
+    for (const track of mounted.values()) {
+      if (anchor && track.overlay.contains(anchor)) pane = track.pane || document;
+      const fields = track.composer?.querySelectorAll?.('textarea, input, [contenteditable="true"], [data-lexical-editor="true"]') ?? [];
+      for (const field of fields) {
+        if (editableText(field).trim().length > 0) {
+          hasComposerText = true;
+          break;
+        }
+      }
+      if (hasComposerText) break;
+    }
+    if (!hasComposerText && activeEditable?.isConnected && editableText(activeEditable).trim().length > 0) {
+      hasComposerText = true;
+    }
+    if (hasComposerText) return 'composing';
+    const scope = pane && pane !== document && pane.isConnected ? pane : document;
+    const contentNodes = scope.querySelectorAll?.(
+      'article, pre, .prose, .markdown, [role="dialog"], [role="alertdialog"], [data-message-id], [data-testid*="message"], [data-testid="conversation-turn"]'
+    ) ?? [];
+    for (const item of contentNodes) {
+      if (item.closest?.('.antipet-composer-ghosts, .antipet-ghost-popover, .surface-composer, #antigravity\\.agentSidePanelInputBox, [data-testid="conversation-row-sidebar"]')) {
+        continue;
+      }
+      if (item.getClientRects?.().length && (item.textContent ?? '').trim().length > 0) {
+        return 'busy';
+      }
+    }
+    return 'clear';
+  }
+
+  function refreshAvoidance() {
+    const currentTime = now();
+    const el = activeEditable?.isConnected ? activeEditable : findEditable(document.activeElement);
+    const typedRecently = currentTime - lastTypedAt < 2200;
+    const focused = Boolean(el && document.activeElement === el);
+    const hasText = Boolean(el && editableText(el).trim().length > 0);
+    const active = Boolean(el && (typedRecently || (focused && hasText)));
+    if (!active) {
+      for (const track of mounted.values()) clearTrackAvoidance(track);
+      if (popover && !popover.hidden && anchor) popover.dataset.backdrop = detectBackdrop();
+      return;
+    }
+    const ownerComposer = findComposerAncestor(el);
+    const edRect = el.getBoundingClientRect?.();
+    let woke = false;
+    for (const track of mounted.values()) {
+      if (ownerComposer && ownerComposer !== track.composer) {
+        clearTrackAvoidance(track);
+        continue;
+      }
+      const inside = ownerComposer === track.composer;
+      const overlayRect = track.overlay.getBoundingClientRect?.();
+      let vertGap = Infinity;
+      let horizOverlap = false;
+      if (edRect && overlayRect && overlayRect.width > 0) {
+        const edRight = edRect.right ?? (edRect.left + (edRect.width ?? 0));
+        const overlayRight = overlayRect.right ?? (overlayRect.left + (overlayRect.width ?? 0));
+        const edBottom = edRect.bottom ?? (edRect.top + (edRect.height ?? 0));
+        const overlayBottom = overlayRect.bottom ?? (overlayRect.top + (overlayRect.height ?? 0));
+        horizOverlap = edRight > overlayRect.left && edRect.left < overlayRight;
+        vertGap = edBottom < overlayRect.top ? overlayRect.top - edBottom
+          : edRect.top > overlayBottom ? edRect.top - overlayBottom : 0;
+      }
+      const near = Boolean(horizOverlap && vertGap <= 64);
+      if (!inside && !near) {
+        clearTrackAvoidance(track);
+        continue;
+      }
+      const nextMode = !inside && vertGap <= 20 ? 'overlap' : 'near';
+      if (track.overlay.dataset.avoiding !== nextMode) track.overlay.dataset.avoiding = nextMode;
+      if (overlayRect && overlayRect.width > 0) {
+        const vx = measureCaretViewportX(el, edRect);
+        if (vx !== undefined) {
+          const localX = vx - overlayRect.left;
+          track.avoidX = localX >= -20 && localX <= overlayRect.width + 20
+            ? clamp(localX, 0, overlayRect.width) : undefined;
+          woke = true;
+        }
+      }
+    }
+    if (popover && !popover.hidden && anchor) popover.dataset.backdrop = detectBackdrop();
+    if (woke) wakeFrames();
+  }
+
+  function markTypingActivity(ed) {
+    activeEditable = ed;
+    lastTypedAt = now();
+    clearTimeout(avoidClearTimer);
+    avoidClearTimer = setTimeout(() => {
+      avoidClearTimer = undefined;
+      refreshAvoidance();
+    }, 2200);
+    refreshAvoidance();
   }
 
   function placeCard() {
@@ -774,6 +1292,7 @@
     popover.setAttribute('aria-label', label);
     popover.dataset.motion = animate() ? motion : 'still';
     popover.dataset.phase = 'open';
+    popover.dataset.backdrop = detectBackdrop();
     popover.inert = false;
     popover.replaceChildren(...content);
     popover.hidden = false;
@@ -853,6 +1372,7 @@
       syncComposers();
     } else {
       interactiveDismissals.delete(cid);
+      syncComposers();
     }
   }
 
@@ -903,6 +1423,7 @@
       }
       if (arrived(cid) || (selectedTab?.isConnected && selectedTab.getAttribute('aria-selected') === 'true')) {
         if (task.state === 'ready') void dismissWithHop(task);
+        else syncComposers();
         scheduleSync();
       } else if (Date.now() - started < 600) {
         const id = setTimeout(() => {
@@ -912,7 +1433,7 @@
         pendingJumps.add(id);
       }
     }
-    if (task.state === 'ready' || target !== cid) confirm();
+    confirm();
     scheduleSync();
   }
 
@@ -953,14 +1474,28 @@
     trigger.setAttribute('aria-controls', 'antipet-ghost-popover');
     trigger.setAttribute('aria-expanded', 'false');
     if (hover) {
-      listen(scope, trigger, 'mouseenter', () => open(false));
-      listen(scope, trigger, 'focus', () => open(false));
+      const scheduleOpen = () => {
+        if (anchor === trigger) {
+          clearTimeout(hideTimer);
+          return;
+        }
+        cancelOpen();
+        const delay = anchor && popover && !popover.hidden ? 120 : 260;
+        if (delay === 120) clearTimeout(hideTimer);
+        openTimer = setTimeout(() => {
+          openTimer = undefined;
+          open(false);
+        }, delay);
+      };
+      listen(scope, trigger, 'mouseenter', scheduleOpen);
+      listen(scope, trigger, 'focus', scheduleOpen);
     }
-    listen(scope, trigger, 'mouseleave', scheduleClose);
-    listen(scope, trigger, 'blur', scheduleClose);
+    listen(scope, trigger, 'mouseleave', () => { cancelOpen(); scheduleClose(); });
+    listen(scope, trigger, 'blur', () => { cancelOpen(); scheduleClose(); });
     listen(scope, trigger, 'keydown', (event) => {
       if (event.key !== 'ArrowDown') return;
       event.preventDefault();
+      cancelOpen();
       open(true);
     });
   }
@@ -970,7 +1505,8 @@
     trigger.dataset.cid = task.conversationId;
     if (ghost.state !== task.state) {
       ghost.state = lane.dataset.state = trigger.dataset.state = task.state;
-      ghost.target = ghost.restUntil = undefined;
+      ghost.target = ghost.restUntil = ghost.nextZzzAt = undefined;
+      delete lane.dataset.shy;
     }
     if (task.isBtw) trigger.dataset.btw = '1';
     else delete trigger.dataset.btw;
@@ -1044,25 +1580,23 @@
     }
   }
 
-  function renderLive(track, current) {
-    const allTasks = snapshot?.tasks ?? [];
+  const paneAssignments = new Map();
+
+  function renderLive(track, current, assignedTasks, allTasks, isPrimary) {
     const online = Boolean(snapshot);
     track.overlay.dataset.bridge = online ? 'online' : 'offline';
-    const tasks = allTasks.filter((task) => {
-      const intent = interactiveDismissals.get(task.conversationId);
-      return !intent?.confirmed || intent.version !== taskVersion(task);
-    });
+    const tasks = assignedTasks.filter((task) => !current.includes(task.conversationId));
     const keep = new Set();
     for (const task of tasks.slice(0, injected.maxGhosts)) {
       const key = 'task:' + task.conversationId;
       keep.add(key);
       const ghost = track.ghosts.get(key) ?? makeGhost(track, key, task.state);
       if (ghost.exitTimer !== undefined) revive(ghost);
-      updateTask(ghost, task, current.includes(task.conversationId));
+      updateTask(ghost, task, false);
     }
     const extra = tasks.slice(injected.maxGhosts);
     updateOverflow(track, extra);
-    if (!tasks.length && (!online || !injected.hideWhenIdle)) {
+    if (isPrimary && !tasks.length && (!online || !injected.hideWhenIdle)) {
       keep.add('placeholder');
       const ghost = track.ghosts.get('placeholder') ?? makeGhost(track, 'placeholder', 'idle');
       if (ghost.exitTimer !== undefined) revive(ghost);
@@ -1076,9 +1610,129 @@
       const intent = interactiveDismissals.get(cid);
       const dismissed = intent && intent.version === taskVersion(ghost.task)
         && !extra.some((task) => task.conversationId === cid);
-      exitGhost(track, ghost, dismissed ? 'hop' : 'exit');
+      const isSoftLeave = cid && !extra.some((task) => task.conversationId === cid)
+        && allTasks.some((task) => task.conversationId === cid);
+      exitGhost(track, ghost, dismissed ? 'hop' : isSoftLeave ? 'self-fade' : 'exit');
     }
     layoutTrack(track);
+  }
+
+  function partitionTasks(composers, currentByComposer) {
+    const allTasks = snapshot?.tasks ?? [];
+    const activeTasks = allTasks.filter((task) => {
+      const intent = interactiveDismissals.get(task.conversationId);
+      if (intent?.confirmed && intent.version === taskVersion(task)) return false;
+      return true;
+    });
+    const activeCids = new Set(activeTasks.map((t) => t.conversationId));
+    for (const [cid, comp] of paneAssignments) {
+      if (!activeCids.has(cid) || !composers.includes(comp)) {
+        paneAssignments.delete(cid);
+      }
+    }
+    const eligibleFor = (task) => composers.filter((comp) => {
+      const cur = currentByComposer.get(comp);
+      if (!cur.includes(task.conversationId)) return true;
+      // Hold an in-flight ready dismissal on its current track so hop wins over self-fade.
+      const intent = interactiveDismissals.get(task.conversationId);
+      const track = mounted.get(comp);
+      return Boolean(intent && !intent.confirmed && intent.version === taskVersion(task)
+        && track?.ghosts.has('task:' + task.conversationId));
+    });
+
+    const pool = activeTasks.filter((task) => eligibleFor(task).length > 0);
+    for (const task of pool) {
+      const eligible = eligibleFor(task);
+      const existing = paneAssignments.get(task.conversationId);
+      if (existing && !eligible.includes(existing)) {
+        paneAssignments.delete(task.conversationId);
+      }
+    }
+
+    if (composers.length === 1) {
+      for (const task of pool) paneAssignments.set(task.conversationId, composers[0]);
+    } else if (composers.length > 1) {
+      const sideQuota = pool.length <= 1 ? 0 : Math.min(2, Math.max(1, Math.floor(pool.length / composers.length)));
+      const counts = new Map(composers.map((c) => [c, 0]));
+      for (const task of pool) {
+        const assigned = paneAssignments.get(task.conversationId);
+        if (assigned) counts.set(assigned, (counts.get(assigned) ?? 0) + 1);
+      }
+      // Assign unassigned tasks: keep primary slots on main, share overflow/tail with side composers.
+      const unassigned = pool.filter((task) => !paneAssignments.has(task.conversationId));
+      const desiredMain = Math.max(1, pool.length - sideQuota * (composers.length - 1));
+      for (const task of unassigned) {
+        const eligible = eligibleFor(task);
+        let chosen;
+        if (eligible.includes(composers[0]) && (counts.get(composers[0]) ?? 0) < desiredMain) {
+          chosen = composers[0];
+        } else {
+          chosen = eligible
+            .filter((c) => c !== composers[0] && (counts.get(c) ?? 0) < sideQuota)
+            .sort((a, b) => (counts.get(a) ?? 0) - (counts.get(b) ?? 0))[0];
+        }
+        if (!chosen) chosen = eligible.includes(composers[0]) ? composers[0] : eligible[0];
+        paneAssignments.set(task.conversationId, chosen);
+        counts.set(chosen, (counts.get(chosen) ?? 0) + 1);
+      }
+      // If a new side composer opened and is under quota, rebalance from main's tail (preserving >=1 on main).
+      for (const side of composers.slice(1)) {
+        while ((counts.get(side) ?? 0) < sideQuota) {
+          const donorTask = [...pool].reverse().find((task) => {
+            const owner = paneAssignments.get(task.conversationId);
+            return owner === composers[0] && (counts.get(composers[0]) ?? 0) > 1 && eligibleFor(task).includes(side);
+          }) || [...pool].reverse().find((task) => {
+            const owner = paneAssignments.get(task.conversationId);
+            return owner !== side && (counts.get(owner) ?? 0) > 1 && eligibleFor(task).includes(side);
+          });
+          if (!donorTask) break;
+          const prev = paneAssignments.get(donorTask.conversationId);
+          counts.set(prev, (counts.get(prev) ?? 0) - 1);
+          paneAssignments.set(donorTask.conversationId, side);
+          counts.set(side, (counts.get(side) ?? 0) + 1);
+        }
+      }
+    }
+
+    const byComposer = new Map(composers.map((c) => [c, []]));
+    for (const task of pool) {
+      const comp = paneAssignments.get(task.conversationId);
+      if (comp) byComposer.get(comp)?.push(task);
+    }
+    return { byComposer, allTasks };
+  }
+
+  function reconcileAmbient(composers) {
+    const counts = [];
+    if (composers.length === 1) {
+      counts.push(count);
+    } else if (composers.length > 1) {
+      let remaining = Math.max(0, count - 1);
+      const sideQuota = Math.min(2, Math.max(1, Math.floor(count / composers.length)));
+      const sideCounts = composers.slice(1).map(() => {
+        const take = Math.min(remaining, sideQuota);
+        remaining -= take;
+        return take;
+      });
+      counts.push(Math.min(count, 1) + remaining, ...sideCounts);
+    }
+    let cursor = 0;
+    composers.forEach((composer, index) => {
+      const track = mounted.get(composer);
+      if (!track) return;
+      const n = counts[index] ?? 0;
+      const keep = new Set();
+      for (let i = 0; i < n; i += 1) {
+        const key = 'ambient:' + (cursor++);
+        keep.add(key);
+        const ghost = track.ghosts.get(key) ?? makeGhost(track, key, 'ambient');
+        if (ghost.exitTimer !== undefined) revive(ghost);
+      }
+      for (const [key, ghost] of track.ghosts) {
+        if (!keep.has(key)) exitGhost(track, ghost, 'self-fade');
+      }
+      layoutTrack(track);
+    });
   }
 
   function acceptEvent(event) {
@@ -1153,6 +1807,7 @@
     dismissRequests.clear();
     closeCard(true);
     interactiveDismissals.clear();
+    paneAssignments.clear();
     snapshot = undefined;
     retryDelay = 1500;
   }
@@ -1189,6 +1844,7 @@
     }
 
     let mountedNew = false;
+    const currentByComposer = new Map();
     for (const [index, composer] of composers.entries()) {
       let track = mounted.get(composer);
       if (!track) {
@@ -1200,16 +1856,26 @@
       mounted.set(composer, track);
       const pane = composer.closest('[data-pane-id], .agy-sheet, .agy-inset-shell, main') || document;
       track.pane = pane;
+      track.snowActive = isSnowActive(track);
       const working = composer.querySelector('[data-testid="input-cancel-button"]')
         || pane.querySelector('[data-testid="status-loading-spinner"], [data-testid="input-cancel-button"]');
       const state = working ? 'working' : 'idle';
       if (overlay.dataset.state !== state) overlay.dataset.state = state;
       if (live) {
         const paneRoute = routeCids.length === composers.length ? [routeCids[index]] : routeCids;
-        renderLive(track, currentCids(composer, pane, paneRoute));
-      } else if (!track.active) {
-        layoutTrack(track);
+        currentByComposer.set(composer, currentCids(composer, pane, paneRoute));
       }
+    }
+    if (live) {
+      const { byComposer, allTasks } = partitionTasks(composers, currentByComposer);
+      composers.forEach((composer, index) => {
+        const track = mounted.get(composer);
+        const current = currentByComposer.get(composer) ?? [];
+        const assigned = byComposer.get(composer) ?? [];
+        renderLive(track, current, assigned, allTasks, index === 0);
+      });
+    } else {
+      reconcileAmbient(composers);
     }
     if (mountedNew) wakeFrames();
     else updateFrames();
@@ -1269,6 +1935,63 @@
       attributes: live,
       ...(live ? { attributeFilter: ['data-selected', 'data-cascade-id', 'data-conversation-id', 'href', 'aria-selected'] } : {})
     });
+    const isOverlayContextTarget = (target) => {
+      if (!target?.closest) return false;
+      const interactiveHit = target.closest('.antipet-ghost-btn, .antipet-ghost-overflow-btn, .antipet-ghost-carrier, .antipet-ghost-popover');
+      const overlayHit = target.closest(overlaySelector);
+      return Boolean(interactiveHit || (overlayHit && overlayHit.dataset?.mode === 'live'));
+    };
+    listen(listeners, document, 'contextmenu', (event) => {
+      if (!isOverlayContextTarget(event.target)) return;
+      event.preventDefault();
+      suppressCustomContextMenu();
+    }, true);
+    listen(listeners, document, 'contextmenu', (event) => {
+      if (!isOverlayContextTarget(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      suppressCustomContextMenu();
+    });
+    listen(listeners, document, 'focusin', (event) => {
+      const ed = findEditable(event.target);
+      if (ed) {
+        activeEditable = ed;
+        refreshAvoidance();
+      } else if (activeEditable) {
+        activeEditable = null;
+        lastTypedAt = -Infinity;
+        clearTimeout(avoidClearTimer);
+        avoidClearTimer = undefined;
+        refreshAvoidance();
+      }
+    });
+    listen(listeners, document, 'focusout', (event) => {
+      if (activeEditable && (event.target === activeEditable || activeEditable.contains?.(event.target))) {
+        activeEditable = null;
+        lastTypedAt = -Infinity;
+        clearTimeout(avoidClearTimer);
+        avoidClearTimer = undefined;
+        refreshAvoidance();
+      }
+    });
+    listen(listeners, document, 'input', (event) => {
+      const ed = findEditable(event.target);
+      if (ed) markTypingActivity(ed);
+    }, { passive: true });
+    listen(listeners, document, 'keydown', (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!(event.key?.length === 1 || event.key === 'Backspace' || event.key === 'Delete' || event.key === 'Enter' || event.isComposing)) return;
+      const ed = findEditable(event.target);
+      if (ed) markTypingActivity(ed);
+    }, { passive: true });
+    listen(listeners, document, 'selectionchange', () => {
+      const ed = findEditable(document.activeElement);
+      if (ed) {
+        activeEditable = ed;
+        refreshAvoidance();
+      }
+    }, { passive: true });
     if (hasRaf) {
       listen(listeners, document, 'pointermove', trackPointer, { passive: true });
       listen(listeners, document.documentElement, 'pointerleave', clearPointer);
@@ -1279,11 +2002,11 @@
       listen(listeners, document, 'pointerdown', outsideCard);
       listen(listeners, document, 'keydown', escapeCard);
       listen(listeners, window, 'popstate', scheduleSync);
-      listen(listeners, window, 'resize', () => { invalidateBounds(); placeCard(); });
-      listen(listeners, window, 'scroll', () => { invalidateBounds(); placeCard(); }, true);
+      listen(listeners, window, 'resize', () => { invalidateBounds(); placeCard(); refreshAvoidance(); });
+      listen(listeners, window, 'scroll', () => { invalidateBounds(); placeCard(); refreshAvoidance(); }, true);
       void connect();
     } else if (hasRaf) {
-      listen(listeners, window, 'resize', invalidateBounds);
+      listen(listeners, window, 'resize', () => { invalidateBounds(); refreshAvoidance(); });
     }
   }
 
@@ -1292,6 +2015,12 @@
     observer.disconnect();
     clearTimeout(timer);
     timer = undefined;
+    cancelOpen();
+    clearTimeout(avoidClearTimer);
+    avoidClearTimer = undefined;
+    activeEditable = null;
+    lastTypedAt = -Infinity;
+    for (const entry of [...activeDrags]) entry.cancel();
     stopFrames();
     unlisten(listeners);
     if (live) {
@@ -1301,7 +2030,9 @@
     }
     for (const track of mounted.values()) unmountTrack(track);
     mounted.clear();
+    paneAssignments.clear();
     document.querySelectorAll(overlaySelector).forEach((overlay) => overlay.remove());
+    document.querySelectorAll('.antipet-ghost-carrier').forEach((carrier) => carrier.remove());
     delete document.documentElement.dataset.antipetHidden;
     delete window.__antipetComposerGhostsCleanup;
   }

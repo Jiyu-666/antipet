@@ -277,7 +277,11 @@ function loadMap(file) {
 function expiredTask({ state, isSubagent, updatedAtMs }, now) {
   const age = now - time(updatedAtMs, 0);
   if (isSubagent) return age > 24 * hour;
-  return (state === 'ready' && age > 4 * hour) || (state === 'background' && age > 72 * hour);
+  if (state === 'background') return age > 72 * hour;
+  if (state === 'ready') return age > 4 * hour;
+  if (state === 'running') return age > 2 * hour;
+  if (state === 'needs_input' || state === 'error') return age > 24 * hour;
+  return false;
 }
 
 function pruneTable(table, expired, limit, timestamp = (entry) => entry.updatedAtMs) {

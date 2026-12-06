@@ -179,8 +179,10 @@ func loadSavedTasks() -> [String: TaskRecord] {
     var map: [String: TaskRecord] = [:]
     for t in list where t.state != .idle {
         let age = now.timeIntervalSince(t.updatedAt)
-        if t.state == .background && age > 86400 { continue }
+        if t.state == .background && age > 259200 { continue }
+        if t.state == .running && age > 7200 { continue }
         if t.state == .ready && age > 14400 { continue }
+        if (t.state == .needs_input || t.state == .error) && age > 86400 { continue }
         map[t.conversationId] = t
     }
     return map
@@ -311,7 +313,7 @@ enum TaskState: String, Codable {
         case .error: return "报错"
         case .ready: return "已完成"
         case .running: return "运行中"
-        case .background: return "后台"
+        case .background: return "挂起"
         case .idle: return "待机"
         }
     }
@@ -375,7 +377,28 @@ struct DbRowInfo {
     let parentId: String
     let status: String
     let notFullyIdle: Bool
+    let killed: Bool
+    let lastModifiedTime: TimeInterval
     let project: String
+}
+
+private func parseSQLiteTimestamp(_ raw: String) -> TimeInterval {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return 0 }
+    if let numeric = Double(trimmed), numeric > 0 {
+        return numeric > 1e12 ? numeric / 1000.0 : numeric
+    }
+    var iso = trimmed.replacingOccurrences(of: " ", with: "T")
+    if iso.hasSuffix("+00:00") {
+        iso = String(iso.dropLast(6)) + "Z"
+    }
+    let fmtFrac = ISO8601DateFormatter()
+    fmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let dt = fmtFrac.date(from: iso) { return dt.timeIntervalSince1970 }
+    let fmt = ISO8601DateFormatter()
+    fmt.formatOptions = [.withInternetDateTime]
+    if let dt = fmt.date(from: iso) { return dt.timeIntervalSince1970 }
+    return 0
 }
 
 struct TranscriptTailInfo {
@@ -591,7 +614,7 @@ enum LocalTruthScanner {
                 var db: OpaquePointer? = nil
                 if sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let handle = db {
                     sqlite3_busy_timeout(handle, 100)
-                    let sql = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, workspace_uris FROM conversation_summaries"
+                    let sql = "SELECT conversation_id, title, parent_conversation_id, status, not_fully_idle, workspace_uris, last_modified_time, killed FROM conversation_summaries"
                     var stmt: OpaquePointer? = nil
                     if sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let s = stmt {
                         while sqlite3_step(s) == SQLITE_ROW {
@@ -606,7 +629,18 @@ enum LocalTruthScanner {
                             let status = colStr(3)
                             let nfi = sqlite3_column_int(s, 4) != 0
                             let proj = extractWorkspaceProject(colStr(5))
-                            freshRows[cid] = DbRowInfo(cid: cid, title: title, parentId: parentId, status: status, notFullyIdle: nfi, project: proj)
+                            let lastMod = parseSQLiteTimestamp(colStr(6))
+                            let killed = sqlite3_column_int(s, 7) != 0
+                            freshRows[cid] = DbRowInfo(
+                                cid: cid,
+                                title: title,
+                                parentId: parentId,
+                                status: status,
+                                notFullyIdle: nfi,
+                                killed: killed,
+                                lastModifiedTime: lastMod,
+                                project: proj
+                            )
                         }
                         sqlite3_finalize(s)
                     }
@@ -3525,6 +3559,41 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
             return true
         }
 
+        // Build parent -> children map once for descendant liveness checks on suspended (not_fully_idle) conversations
+        var childrenByParent: [String: [String]] = [:]
+        for (_, row) in snap.dbRows where !row.parentId.isEmpty {
+            childrenByParent[row.parentId, default: []].append(row.cid)
+        }
+        let suspendedWindow: TimeInterval = 12 * 3600
+        func suspendedActivity(_ rootCid: String, _ rootRow: DbRowInfo) -> (active: Bool, hasRunningDescendant: Bool, treeLastActivity: TimeInterval) {
+            if !rootRow.parentId.isEmpty || rootRow.killed || rootRow.status != "CASCADE_RUN_STATUS_IDLE" || !rootRow.notFullyIdle {
+                return (false, false, 0)
+            }
+            if snap.mainAnns[rootCid]?.archived == true {
+                return (false, false, 0)
+            }
+            var maxTs = max(rootRow.lastModifiedTime, tails[rootCid]?.mtime ?? 0)
+            var hasRunningDesc = false
+            var stack = childrenByParent[rootCid] ?? []
+            var seen: Set<String> = [rootCid]
+            while let childId = stack.popLast() {
+                if !seen.insert(childId).inserted { continue }
+                if let childRow = snap.dbRows[childId], !childRow.killed {
+                    if childRow.lastModifiedTime > maxTs {
+                        maxTs = childRow.lastModifiedTime
+                    }
+                    if childRow.status == "CASCADE_RUN_STATUS_RUNNING" {
+                        hasRunningDesc = true
+                    }
+                }
+                if let nested = childrenByParent[childId] {
+                    stack.append(contentsOf: nested)
+                }
+            }
+            let fresh = hasRunningDesc || (maxTs > 0 && (now - maxTs) <= suspendedWindow)
+            return (fresh, hasRunningDesc, maxTs)
+        }
+
         // 1) Update / validate existing tracked tasks (renames, BTW <-> Main promotion, ghost pruning, view sync)
         for (cid, var t) in tasks {
             // Drop internal subagents immediately
@@ -3680,29 +3749,52 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
                     }
                 }
             } else if (t.state == .running || t.state == .background) && !t.isBtwThread {
-                // Catch missed Stop hook when SQLite confirms IDLE & fully idle
-                if let row = dbRow, row.status == "CASCADE_RUN_STATUS_IDLE" && !row.notFullyIdle {
+                // Catch missed Stop hook or suspended background handoff when SQLite confirms IDLE
+                if let row = dbRow, row.status == "CASCADE_RUN_STATUS_IDLE" {
                     let ageSinceHook = now - t.updatedAt.timeIntervalSince1970
-                    if ageSinceHook > 10.0 {
-                        let refMtime = tail?.mtime ?? t.updatedAt.timeIntervalSince1970
-                        let viewedAfter = (ann?.lastUserViewTime ?? 0) >= (refMtime - 1.0)
-                        if viewedAfter || (now - refMtime) > 14400 {
-                            tasks.removeValue(forKey: cid)
-                            syncedRead += 1
-                            changed = true
-                            continue
-                        } else if (dismissedAt[cid] ?? 0) < refMtime {
-                            t.state = .ready
-                            t.detail = "已完成，等你继续指示"
-                            t.updatedAt = Date(timeIntervalSince1970: refMtime)
-                            t.unreadAlert = true
-                            changed = true
+                    if t.state == .background || ageSinceHook > 10.0 {
+                        if row.notFullyIdle {
+                            let info = suspendedActivity(cid, row)
+                            if info.active {
+                                let targetDetail = info.hasRunningDescendant ? "子任务后台运行中" : "长期挂起中"
+                                if t.state != .background || t.detail != targetDetail {
+                                    t.state = .background
+                                    t.detail = targetDetail
+                                    t.unreadAlert = false
+                                    changed = true
+                                }
+                            } else {
+                                tasks.removeValue(forKey: cid)
+                                prunedGhosts += 1
+                                changed = true
+                                continue
+                            }
                         } else {
-                            tasks.removeValue(forKey: cid)
-                            changed = true
-                            continue
+                            let refMtime = tail?.mtime ?? t.updatedAt.timeIntervalSince1970
+                            let viewedAfter = (ann?.lastUserViewTime ?? 0) >= (refMtime - 1.0)
+                            if viewedAfter || (now - refMtime) > 14400 {
+                                tasks.removeValue(forKey: cid)
+                                syncedRead += 1
+                                changed = true
+                                continue
+                            } else if (dismissedAt[cid] ?? 0) < refMtime {
+                                t.state = .ready
+                                t.detail = "已完成，等你继续指示"
+                                t.updatedAt = Date(timeIntervalSince1970: refMtime)
+                                t.unreadAlert = true
+                                changed = true
+                            } else {
+                                tasks.removeValue(forKey: cid)
+                                changed = true
+                                continue
+                            }
                         }
                     }
+                } else if t.state == .background, let row = dbRow, row.status == "CASCADE_RUN_STATUS_RUNNING" {
+                    t.state = .running
+                    t.detail = "运行中"
+                    t.updatedAt = Date()
+                    changed = true
                 }
             } else if (t.state == .running || t.state == .background) && t.isBtwThread {
                 // For BTW threads (not in SQLite), catch missed Stop hook after 90s idle on plain PLANNER_RESPONSE
@@ -3758,17 +3850,9 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
             } else if isMain, let row = dbRow {
                 if row.status == "CASCADE_RUN_STATUS_RUNNING" {
                     let age = now - tail.mtime
-                    if age < 300 {
-                        recoveredState = .running
-                        recoveredDetail = "运行中"
-                    } else {
-                        recoveredState = .background
-                        recoveredDetail = "长时间运行中"
-                    }
-                } else if row.notFullyIdle {
-                    recoveredState = .background
-                    recoveredDetail = "后台任务仍在运行"
-                } else if (now - tail.mtime) < 3600 {
+                    recoveredState = .running
+                    recoveredDetail = age < 300 ? "运行中" : "长时间运行中"
+                } else if !row.notFullyIdle, (now - tail.mtime) < 3600 {
                     // Recently finished Main conversation not yet viewed in Antigravity
                     let viewedAfter = (ann?.lastUserViewTime ?? 0) >= (tail.mtime - 1.0)
                     if !viewedAfter && tail.lastType == "PLANNER_RESPONSE" && !tail.lastHasToolCalls {
@@ -3824,6 +3908,46 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
                 parentTitle: parentTitle,
                 updatedAt: Date(timeIntervalSince1970: tail.mtime),
                 unreadAlert: st.isAlert
+            )
+            recovered += 1
+            changed = true
+        }
+
+        // 2b) Selectively recover genuinely active long-running suspended conversations (not_fully_idle=1)
+        //     whose root or descendant subagent tree was active within the last 12h (or has a running child).
+        var suspendedCandidates: [(cid: String, row: DbRowInfo, hasRunningDesc: Bool, treeTs: TimeInterval)] = []
+        for (cid, row) in snap.dbRows {
+            if tasks[cid] != nil || !row.parentId.isEmpty { continue }
+            let info = suspendedActivity(cid, row)
+            if !info.active { continue }
+            let rootTs = max(row.lastModifiedTime, tails[cid]?.mtime ?? 0)
+            if let dTime = dismissedAt[cid], rootTs <= dTime + 1.0 {
+                continue
+            }
+            suspendedCandidates.append((cid, row, info.hasRunningDescendant, info.treeLastActivity))
+        }
+        suspendedCandidates.sort { $0.treeTs > $1.treeTs }
+        let existingBgCount = tasks.values.filter { $0.state == .background }.count
+        let bgRoom = max(0, 6 - existingBgCount)
+        for item in suspendedCandidates.prefix(bgRoom) {
+            let ann = snap.mainAnns[item.cid]
+            let tail = tails[item.cid]
+            let realTitle = !(ann?.title ?? "").isEmpty ? ann!.title : item.row.title
+            let fallbackTitle = !realTitle.isEmpty ? realTitle : (tail?.firstUserPrompt ?? "")
+            let rootTs = max(item.row.lastModifiedTime, tail?.mtime ?? 0)
+            tasks[item.cid] = TaskRecord(
+                conversationId: item.cid,
+                project: item.row.project,
+                title: fallbackTitle,
+                titleIsReal: !realTitle.isEmpty,
+                state: .background,
+                detail: item.hasRunningDesc ? "子任务后台运行中" : "长期挂起中",
+                isSubagent: false,
+                isBtw: false,
+                parentId: "",
+                parentTitle: "",
+                updatedAt: Date(timeIntervalSince1970: rootTs > 0 ? rootTs : now),
+                unreadAlert: false
             )
             recovered += 1
             changed = true
@@ -4001,17 +4125,18 @@ final class DeskPetController: NSObject, NSApplicationDelegate, UNUserNotificati
     private func runHygieneAndFullscreenCheck() {
         let now = Date()
         var changed = false
-        for (cid, var t) in tasks {
+        for (cid, t) in tasks {
             let age = now.timeIntervalSince(t.updatedAt)
-            if t.state == .running && age > 300 {
-                t.state = .background
-                t.detail = "长时间运行中"
-                tasks[cid] = t
+            if t.state == .background && age > 259200 {
+                tasks.removeValue(forKey: cid)
                 changed = true
-            } else if t.state == .background && age > 259200 {
+            } else if t.state == .running && age > 7200 {
                 tasks.removeValue(forKey: cid)
                 changed = true
             } else if t.state == .ready && age > 14400 {
+                tasks.removeValue(forKey: cid)
+                changed = true
+            } else if (t.state == .needs_input || t.state == .error) && age > 86400 {
                 tasks.removeValue(forKey: cid)
                 changed = true
             }

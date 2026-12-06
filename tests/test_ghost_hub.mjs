@@ -540,6 +540,115 @@ test('frontend CLI owns desktop autostart separately from the Swift config', (t)
   assert.equal(fs.readFileSync(f.file('config.json'), 'utf8'), raw);
 });
 
+test('selective background recovery keeps active suspended trees, hides dead ones, and respects dismissal', async (t) => {
+  await network(t);
+  const { f, tokens, get, post } = await service(t);
+  const { uiToken } = tokens;
+  const now = Date.now();
+  const hour = 3_600_000;
+
+  // A fresh background update is retained at lowest priority; stale (>72h) background expires.
+  assert.equal((await post('/state', { conversationId: low, state: 'background', updatedAtMs: now - 1000 })).status, 200);
+  assert.equal((await post('/state', { conversationId: high, state: 'running', updatedAtMs: now - 2000 })).status, 200);
+  assert.equal((await post('/state', { conversationId: third, state: 'background', updatedAtMs: now - 73 * hour })).status, 200);
+  assert.deepEqual((await get()).data.tasks.map((task) => [task.conversationId, task.state]), [
+    [high, 'running'],
+    [low, 'background']
+  ]);
+
+  // Dismissing a background task hides it cleanly until newer activity arrives.
+  const snapBeforeDismiss = (await get()).data;
+  const bgItem = snapBeforeDismiss.tasks.find((task) => task.conversationId === low);
+  assert.equal((await post('/dismiss', {
+    conversationId: low,
+    expectedState: 'background',
+    expectedUpdatedAtMs: bgItem.updatedAtMs
+  }, uiToken)).data.dismissed, true);
+  assert.deepEqual((await get()).data.tasks.map((task) => [task.conversationId, task.state]), [[high, 'running']]);
+
+  // Stale running (> 2h) and stale needs_input/error (> 24h) expire cleanly.
+  await Promise.all([
+    post('/state', { conversationId: 'abababab', state: 'running', updatedAtMs: now - 3 * hour }),
+    post('/state', { conversationId: 'cdcdcdcd', state: 'needs_input', updatedAtMs: now - 25 * hour }),
+    post('/state', { conversationId: 'dddddddd', state: 'error', updatedAtMs: now - 25 * hour }),
+    post('/state', { conversationId: 'eeeeeeee', state: 'running', updatedAtMs: now - 10 * 60_000 })
+  ]);
+  const snap = (await get()).data;
+  assert.deepEqual(snap.tasks.map((task) => [task.conversationId, task.state]), [
+    [high, 'running'],
+    ['eeeeeeee', 'running']
+  ]);
+
+  // Reconciler recovers active not_fully_idle trees (recent root or recent/running child) as background,
+  // while excluding stale (>12h quiet tree), killed, and archived rows.
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major > 22 || (major === 22 && minor >= 13)) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbFile = path.join(f.antigravityDir, 'conversation_summaries.db');
+    const writer = new DatabaseSync(dbFile);
+    t.after(() => writer.close());
+    const iso = (ms) => new Date(ms).toISOString().replace('T', ' ').replace('Z', '+00:00');
+    writer.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT, title TEXT, parent_conversation_id TEXT,
+        status TEXT, not_fully_idle INTEGER, workspace_uris TEXT,
+        last_modified_time TEXT, killed INTEGER
+      );
+      INSERT INTO conversation_summaries VALUES ('11111111', 'Stale Dead BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 20 * hour)}', 0);
+      INSERT INTO conversation_summaries VALUES ('22222222', 'Active Child BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 23 * hour)}', 0);
+      INSERT INTO conversation_summaries VALUES ('2222222a', 'Running Child', '22222222', 'CASCADE_RUN_STATUS_RUNNING', 1, '[]', '${iso(now - 30_000)}', 0);
+      INSERT INTO conversation_summaries VALUES ('2222222b', 'Recent Root BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 2 * hour)}', 0);
+      INSERT INTO conversation_summaries VALUES ('2222222c', 'Killed BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 60_000)}', 1);
+      INSERT INTO conversation_summaries VALUES ('33333333', 'Long Run', '', 'CASCADE_RUN_STATUS_RUNNING', 0, '[]', '${iso(now - 10 * 60_000)}', 0);
+      INSERT INTO conversation_summaries VALUES ('44444444', 'Done Unviewed', '', 'CASCADE_RUN_STATUS_IDLE', 0, '[]', '${iso(now - 3 * hour)}', 0);
+    `);
+    const reconciler = createReconciler(f.antigravityDir);
+    const localTruth = await reconciler.scan();
+    const tasks = new Map([
+      ['33333333', { conversationId: '33333333', state: 'running', updatedAtMs: now - 10 * 60_000 }],
+      ['44444444', { conversationId: '44444444', state: 'running', updatedAtMs: now - 3 * hour }],
+      ['55555555', { conversationId: '55555555', state: 'needs_input', updatedAtMs: now - 25 * hour }],
+      ['66666666', { conversationId: '66666666', state: 'error', updatedAtMs: now - 25 * hour }]
+    ]);
+    const reconciled = reconciler.reconcile(tasks, localTruth, now);
+    assert.deepEqual(reconciled.map((task) => [task.conversationId, task.state]), [
+      ['33333333', 'running'],
+      ['22222222', 'background'],
+      ['2222222b', 'background']
+    ]);
+    assert.equal(reconciled.find((t) => t.conversationId === '22222222').detail, '子任务后台运行中');
+    assert.equal(reconciled.find((t) => t.conversationId === '2222222b').detail, '长期挂起中');
+
+    // Live hub snapshot with SQLite surfaces active suspended trees behind running tasks,
+    // and keeps dismissed suspended trees hidden even when their child subagent is active.
+    const fSql = fixture(t);
+    const dbSqlFile = path.join(fSql.antigravityDir, 'conversation_summaries.db');
+    const sqlWriter = new DatabaseSync(dbSqlFile);
+    t.after(() => sqlWriter.close());
+    sqlWriter.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT, title TEXT, parent_conversation_id TEXT,
+        status TEXT, not_fully_idle INTEGER, workspace_uris TEXT,
+        last_modified_time TEXT, killed INTEGER
+      );
+      INSERT INTO conversation_summaries VALUES ('11111111', 'Stale Dead BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 20 * hour)}', 0);
+      INSERT INTO conversation_summaries VALUES ('22222222', 'Active Child BG', '', 'CASCADE_RUN_STATUS_IDLE', 1, '[]', '${iso(now - 23 * hour)}', 0);
+      INSERT INTO conversation_summaries VALUES ('2222222a', 'Running Child', '22222222', 'CASCADE_RUN_STATUS_RUNNING', 1, '[]', '${iso(now - 30_000)}', 0);
+      INSERT INTO conversation_summaries VALUES ('33333333', 'Long Run', '', 'CASCADE_RUN_STATUS_RUNNING', 0, '[]', '${iso(now - 10 * 60_000)}', 0);
+    `);
+    const { get: getSql, post: postSql } = await service(t, { fixture: fSql });
+    await postSql('/state', { conversationId: '33333333', state: 'running', updatedAtMs: now - 10 * 60_000 });
+    const sqlSnap = (await getSql()).data;
+    assert.equal(sqlSnap.reconcilerMode, 'hooks-annotations-and-sqlite');
+    assert.deepEqual(sqlSnap.tasks.map((task) => [task.conversationId, task.state]), [
+      ['33333333', 'running'],
+      ['22222222', 'background']
+    ]);
+    assert.equal(sqlSnap.counts.alerts, 0);
+    assert.equal(sqlSnap.counts.active, 2);
+  }
+});
+
 function mockBrowser(fetch) {
   let document;
   class Element extends EventTarget {
@@ -757,26 +866,32 @@ test('live composer shares a stream and safely renders tasks, overflow, and conf
   stream.send(message(1, tasks).slice(27));
   await eventually(() => overlay.dataset.bridge === 'online');
   assert.equal(streams.length, 1);
+  // With two panes open, ghosts are partitioned without duplication and each pane hides its own current conversation.
+  const firstCids = [...overlay.querySelectorAll('.antipet-ghost-btn')].map((b) => b.dataset.cid);
+  const splitCids = [...split.querySelectorAll('.antipet-ghost-btn')].map((b) => b.dataset.cid);
+  assert.equal(firstCids.includes(low), false);
+  assert.equal(splitCids.includes(high), false);
+  assert.equal(firstCids.filter((cid) => splitCids.includes(cid)).length, 0);
+  assert.deepEqual([...firstCids, ...splitCids].sort(), [low, high, third].sort());
+
+  // Close the split pane and move off low/high so all 3 tasks return cleanly to the primary composer (2 visible + 1 overflow).
+  split.parentElement.remove();
+  delete first.parentElement.dataset.conversationId;
+  window.history.pushState(null, '', '/');
+  window.dispatchEvent(new Event('popstate'));
+  browser.advance(250);
   assert.equal(overlay.querySelector('.antipet-ghost-overflow-btn').textContent, '+1');
-  const [ready, running] = overlay.querySelectorAll('.antipet-ghost-btn');
+  assert.equal(overlay.querySelectorAll('.antipet-ghost-btn').length, 2);
+  const ready = overlay.querySelector('[data-cid="' + low + '"]');
+  const running = overlay.querySelector('[data-cid="' + high + '"]');
   assert.equal(ready.dataset.cid, low);
   assert.equal(ready.dataset.state, 'ready');
   assert.equal(ready.dataset.btw, '1');
   assert.equal(running.dataset.state, 'running');
-  assert.equal(ready.getAttribute('aria-current'), 'true');
-  assert.equal(running.getAttribute('aria-current'), null);
-  assert.equal(split.querySelectorAll('.antipet-ghost-btn')[0].getAttribute('aria-current'), null);
-  assert.equal(split.querySelectorAll('.antipet-ghost-btn')[1].getAttribute('aria-current'), 'true');
-
-  delete first.parentElement.dataset.conversationId;
-  delete split.parentElement.dataset.cascadeId;
-  window.history.pushState(null, '', '/c/' + low + '+' + high);
-  window.dispatchEvent(new Event('popstate'));
-  browser.advance(250);
-  assert.equal(overlay.querySelectorAll('.antipet-ghost-btn')[0].getAttribute('aria-current'), 'true');
-  assert.equal(split.querySelectorAll('.antipet-ghost-btn')[1].getAttribute('aria-current'), 'true');
 
   ready.dispatchEvent(new Event('mouseenter'));
+  assert.equal(document.querySelector('.antipet-ghost-popover'), null);
+  browser.advance(260);
   const card = document.querySelector('.antipet-ghost-popover');
   assert.equal(card.parentElement, document.body);
   assert.equal(card.querySelector('.antipet-ghost-title').textContent, untrusted);
@@ -810,10 +925,14 @@ test('live composer shares a stream and safely renders tasks, overflow, and conf
   document.body.append(selected);
   browser.advance(40);
   assert.deepEqual(dismissals, [{ conversationId: low, expectedState: 'ready', expectedUpdatedAtMs: version }]);
+  // Entering conversation low hides its own ghost on the composer, and leaving restores it if still present in snapshot.
+  browser.advance(250);
+  assert.equal(overlay.querySelector('[data-cid="' + low + '"]'), null);
+  selected.remove();
   window.history.pushState(null, '', '/');
   window.dispatchEvent(new Event('popstate'));
   browser.advance(250);
-  assert.equal(overlay.querySelector('[data-cid="' + low + '"]').getAttribute('aria-current'), 'true');
+  assert.ok(overlay.querySelector('[data-cid="' + low + '"]'));
 
   const parent = document.createElement('section');
   parent.dataset.cascadeId = high;

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HUB_PORT, ensureHubTokens, getDesktopPort, getHubStatus, getSupportDir, launchHub, stopHub } from './ghost-hub.mjs';
 
-const DEFAULTS = { enabled: false, count: 3, placement: 'top-edge', motion: 'calm', size: 22, opacity: 0.92 };
+const DEFAULTS = { enabled: false, count: 3, placement: 'top-edge', motion: 'calm', size: 22, opacity: 0.92, snow: false };
 const LIVE_DEFAULTS = { mode: 'live', port: DEFAULT_HUB_PORT, maxGhosts: 5, hideWhenIdle: false };
 const LIVE_FLAGS = { port: 'port', 'max-ghosts': 'maxGhosts', 'hide-when-idle': 'hideWhenIdle' };
 const START = '/* ANTIPET-COMPOSER-GHOSTS:START */';
@@ -23,7 +23,8 @@ const OPTIONS = {
   mode: { valid: (v) => ['ambient', 'live'].includes(v), expected: 'ambient or live' },
   port: { valid: (v) => Number.isInteger(v) && v >= 1025 && v <= 65535, expected: 'an integer from 1025 to 65535' },
   'max-ghosts': { valid: (v) => Number.isInteger(v) && v >= 1 && v <= 6, expected: 'an integer from 1 to 6' },
-  'hide-when-idle': { valid: (v) => typeof v === 'boolean', expected: 'true or false' }
+  'hide-when-idle': { valid: (v) => typeof v === 'boolean', expected: 'true or false' },
+  snow: { valid: (v) => typeof v === 'boolean', expected: 'true or false' }
 };
 
 function error(code, message) {
@@ -57,7 +58,7 @@ function parseArgs([command, ...args]) {
     let parsed = typeof defaultValue === 'number'
       ? (/^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) ? Number(value) : NaN)
       : value;
-    if (name === 'hide-when-idle' && ['true', 'false'].includes(value)) parsed = value === 'true';
+    if ((name === 'hide-when-idle' || name === 'snow') && ['true', 'false'].includes(value)) parsed = value === 'true';
     options[key] = validate(name, parsed, 'INVALID_ARGUMENT');
   }
   return { command, options };

@@ -3,6 +3,23 @@ import path from 'node:path';
 
 export const validCid = (id) => typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id);
 const hour = 3_600_000;
+const suspendedWindowMs = 12 * hour;
+const maxBackgroundGhosts = 6;
+
+function parseDbTimeMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return n > 1e12 ? n : n * 1000;
+  }
+  const parsed = Date.parse(trimmed.replace(' ', 'T'));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
 
 function stat(file) {
   try {
@@ -113,13 +130,19 @@ export function createReconciler(root) {
         if (!hasRequiredSidecars(db, wal)) return dbStamp !== undefined;
         const conn = new api.DatabaseSync(db, { readOnly: true });
         try {
-          const fresh = conn.prepare('SELECT conversation_id, substr(title,1,256) AS title, parent_conversation_id, status, not_fully_idle, substr(workspace_uris,1,4096) AS workspace_uris FROM conversation_summaries LIMIT 2000').all();
+          const cols = new Set(conn.prepare('PRAGMA table_info(conversation_summaries)').all().map((c) => c.name));
+          const modExpr = cols.has('last_modified_time') ? 'last_modified_time' : 'NULL AS last_modified_time';
+          const killedExpr = cols.has('killed') ? 'killed' : '0 AS killed';
+          const fresh = conn.prepare(`SELECT conversation_id, substr(title,1,256) AS title, parent_conversation_id, status, not_fully_idle, substr(workspace_uris,1,4096) AS workspace_uris, ${modExpr}, ${killedExpr} FROM conversation_summaries LIMIT 2000`).all();
           rows = new Map(fresh.filter((row) => validCid(row.conversation_id)).map((row) => {
             const previous = rows.get(row.conversation_id);
             const sameState = previous?.status === row.status && previous?.not_fully_idle === row.not_fully_idle;
+            const lastModifiedMs = parseDbTimeMs(row.last_modified_time);
             return [row.conversation_id, {
               ...row,
-              updatedAtMs: sameState ? previous.updatedAtMs : Math.max(info.mtimeMs, wal?.mtimeMs ?? 0)
+              killed: Boolean(row.killed),
+              lastModifiedMs,
+              updatedAtMs: lastModifiedMs || (sameState ? previous.updatedAtMs : Math.max(info.mtimeMs, wal?.mtimeMs ?? 0))
             }];
           }));
           dbStamp = current;
@@ -140,7 +163,44 @@ export function createReconciler(root) {
   }
 
   function reconcile(tasks, { anns, rows }, now) {
+    const childrenByParent = new Map();
+    for (const row of rows.values()) {
+      if (!row.parent_conversation_id) continue;
+      let list = childrenByParent.get(row.parent_conversation_id);
+      if (!list) {
+        list = [];
+        childrenByParent.set(row.parent_conversation_id, list);
+      }
+      list.push(row.conversation_id);
+    }
+
+    const suspendedActivity = (rootId, rootRow, ann) => {
+      if (!rootRow || rootRow.parent_conversation_id || rootRow.killed
+          || rootRow.status !== 'CASCADE_RUN_STATUS_IDLE' || !rootRow.not_fully_idle || ann?.archived) {
+        return { active: false, hasRunningDescendant: false, treeLastActivityMs: 0 };
+      }
+      let maxTs = rootRow.lastModifiedMs || 0;
+      let hasRunningDesc = false;
+      const stack = [...(childrenByParent.get(rootId) ?? [])];
+      const seen = new Set([rootId]);
+      while (stack.length) {
+        const childId = stack.pop();
+        if (seen.has(childId)) continue;
+        seen.add(childId);
+        const child = rows.get(childId);
+        if (child && !child.killed) {
+          if (child.lastModifiedMs > maxTs) maxTs = child.lastModifiedMs;
+          if (child.status === 'CASCADE_RUN_STATUS_RUNNING') hasRunningDesc = true;
+        }
+        const nested = childrenByParent.get(childId);
+        if (nested) stack.push(...nested);
+      }
+      const fresh = hasRunningDesc || (maxTs > 0 && now - maxTs <= suspendedWindowMs);
+      return { active: fresh, hasRunningDescendant: hasRunningDesc, treeLastActivityMs: maxTs };
+    };
+
     const result = [];
+    const bgItems = [];
     for (const id of new Set([...tasks.keys(), ...rows.keys()])) {
       const ann = anns.get(id);
       const row = rows.get(id);
@@ -148,9 +208,12 @@ export function createReconciler(root) {
       if (task?.state === 'idle' || task?.isSubagent || ann?.archived || (row?.parent_conversation_id && !ann?.isBtw && !task?.isBtw)) continue;
       if (task?.state === 'ready' && !task.isBtw && now - task.updatedAtMs >= 2000 && ann?.viewedAtMs >= task.updatedAtMs - 1000) continue;
 
-      const state = row?.status === 'CASCADE_RUN_STATUS_RUNNING' ? 'running' : row?.not_fully_idle ? 'background' : null;
-      // A summary has no per-row update time. Recover active work, but let explicit hook state win.
-      if (!task && !state) continue;
+      const susp = suspendedActivity(id, row, ann);
+      const rowState = row?.status === 'CASCADE_RUN_STATUS_RUNNING'
+        ? 'running'
+        : susp.active ? 'background' : null;
+      if (!task && !rowState) continue;
+
       let project = task?.project;
       if (!project && row?.workspace_uris) {
         try {
@@ -159,20 +222,55 @@ export function createReconciler(root) {
           // Older workspaces may not have a usable URI.
         }
       }
-      const updatedAtMs = task?.updatedAtMs ?? Math.min(row.updatedAtMs, ann?.mtimeMs ?? row.updatedAtMs);
+      const rootMs = row?.lastModifiedMs || Math.min(row?.updatedAtMs ?? now, ann?.mtimeMs ?? row?.updatedAtMs ?? now);
+      const updatedAtMs = task?.updatedAtMs ?? rootMs;
+
+      let state = task?.state ?? rowState;
+      let detail = task?.detail || (state === 'background' ? (susp.hasRunningDescendant ? '子任务后台运行中' : '长期挂起中') : '运行中');
+
+      if (task?.state === 'background') {
+        if (row?.status === 'CASCADE_RUN_STATUS_RUNNING') {
+          state = 'running';
+          detail = '运行中';
+        } else if (row && !susp.active) {
+          continue;
+        } else if (susp.active) {
+          detail = susp.hasRunningDescendant ? '子任务后台运行中' : '长期挂起中';
+        }
+      } else if (task?.state === 'running' && row?.status === 'CASCADE_RUN_STATUS_IDLE' && now - updatedAtMs > 10_000) {
+        if (row.not_fully_idle) {
+          if (!susp.active) continue;
+          state = 'background';
+          detail = susp.hasRunningDescendant ? '子任务后台运行中' : '长期挂起中';
+        } else if (!task.isBtw && (ann?.viewedAtMs >= updatedAtMs - 1000 || now - updatedAtMs > 4 * hour)) {
+          continue;
+        }
+      }
+
       const item = {
-        conversationId: id, state, detail: state === 'running' ? '运行中' : '后台任务仍在运行',
-        ...task, project, updatedAtMs, title: ann?.title || row?.title || task?.title,
-        isBtw: ann?.isBtw ?? task?.isBtw, parentId: ann?.parentId ?? task?.parentId,
+        conversationId: id,
+        ...task,
+        state,
+        detail,
+        project,
+        updatedAtMs,
+        title: ann?.title || row?.title || task?.title,
+        isBtw: ann?.isBtw ?? task?.isBtw,
+        parentId: ann?.parentId ?? task?.parentId,
         parentTitle: ann?.parentTitle ?? task?.parentTitle
       };
-      if (item.state === 'running' && now - updatedAtMs > 5 * 60_000) {
-        item.state = 'background';
-        item.detail = '长时间运行中';
+      if (item.state === 'running' && now - updatedAtMs > 2 * hour && row?.status !== 'CASCADE_RUN_STATUS_RUNNING') continue;
+      if ((item.state === 'needs_input' || item.state === 'error') && now - updatedAtMs > 24 * hour) continue;
+      if (item.state === 'ready' && now - updatedAtMs > 4 * hour) continue;
+      if (item.state === 'background') {
+        if (!susp.active && now - updatedAtMs > 72 * hour) continue;
+        bgItems.push({ item, sortTs: susp.treeLastActivityMs || updatedAtMs });
+      } else {
+        result.push(item);
       }
-      if (item.state === 'background' && now - updatedAtMs > 72 * hour) continue;
-      result.push(item);
     }
+    bgItems.sort((a, b) => b.sortTs - a.sortTs);
+    for (const entry of bgItems.slice(0, maxBackgroundGhosts)) result.push(entry.item);
     return result;
   }
 
