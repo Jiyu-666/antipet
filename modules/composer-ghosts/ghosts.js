@@ -47,27 +47,13 @@
     }
   });
 
-  function element(className) {
-    const div = document.createElement('div');
-    div.className = className;
-    return div;
-  }
-
-  function spriteDrift() {
-    const drift = element('antipet-ghost-drift');
-    const bob = element('antipet-ghost-bob');
-    bob.append(sprite.cloneNode(true), element('antipet-ghost-spark'));
-    drift.append(bob);
-    return drift;
-  }
-
   function createOverlay(composer) {
-    const overlay = element('antipet-composer-ghosts pointer-events-none absolute inset-0');
+    const overlay = node('div', 'antipet-composer-ghosts pointer-events-none absolute inset-0');
     if (live) {
       overlay.dataset.mode = 'live';
       overlay.setAttribute('role', 'region');
       overlay.setAttribute('aria-label', 'Antipet 对话幽灵');
-    } else {
+    } else if (placement === 'inside') {
       overlay.setAttribute('aria-hidden', 'true');
     }
     overlay.dataset.antipetGhosts = '1';
@@ -79,16 +65,32 @@
     overlay.style.setProperty('--ghost-size', size + 'px');
     overlay.style.setProperty('--ghost-opacity', String(opacity));
 
-    for (let i = 0; !live && i < count; i += 1) {
-      const lane = element('antipet-ghost-lane');
-      lane.append(spriteDrift());
-      overlay.append(lane);
-    }
-    return overlay;
+    const track = { overlay, ghosts: new Map(), pairs: new Map(), listeners: [], extra: [] };
+    listen(track.listeners, composer, 'input', () => typing(track));
+    listen(track.listeners, composer, 'keydown', (event) => {
+      if (!overlay.contains(event.target) && !event.ctrlKey && !event.metaKey && !event.altKey
+          && (event.key?.length === 1 || event.key === 'Backspace' || event.key === 'Delete' || event.isComposing)) {
+        typing(track);
+      }
+    });
+    for (let i = 0; !live && i < count; i += 1) makeGhost(track, 'ambient:' + i, 'ambient');
+    return track;
   }
 
   const mounted = new Map();
-  const rendered = new WeakMap();
+  const listeners = [];
+  const cardListeners = [];
+  const cardItems = [];
+  const hasRaf = typeof window.requestAnimationFrame === 'function';
+  const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)');
+  const animate = () => hasRaf && motion !== 'still' && !document.hidden && !reduced?.matches;
+  const now = () => typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
+  const random = (min, max) => min + Math.random() * (max - min);
+  const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
+  const overflowSpace = 40; // 30px button + 10px gutter, mirrored by the static layout.
+  let raf;
+  let lastFrame;
+  let pointer;
   let timer;
   let generation = 0;
   let controller;
@@ -97,9 +99,12 @@
   let snapshot;
   let popover;
   let anchor;
+  let fadingAnchor;
   let hideTimer;
+  let cardFadeTimer;
   const pendingJumps = new Set();
   const dismissRequests = new Set();
+  const interactiveDismissals = new Map();
   const status = {
     needs_input: ['待确认', '?'], error: ['报错', '×'], ready: ['已完成', '✓'],
     running: ['运行中', ''], background: ['后台', '☾'], idle: ['待机', 'Zz']
@@ -123,14 +128,415 @@
     return el;
   }
 
-  function closeCard() {
+  function listen(scope, target, type, callback, options) {
+    if (typeof target?.addEventListener !== 'function') return;
+    target.addEventListener(type, callback, options);
+    scope.push(() => target.removeEventListener?.(type, callback, options));
+  }
+
+  function unlisten(scope) {
+    for (const remove of scope.splice(0)) remove();
+  }
+
+  const personalities = {
+    ambient: { speed: 15, rest: 0.9, sleepy: true },
+    idle: { speed: 12, rest: 0.95, sleepy: true },
+    background: { speed: 17, rest: 0.82, sleepy: true },
+    running: { speed: 41, rest: 0.28 },
+    ready: { speed: 28, rest: 0.53 },
+    needs_input: { speed: 37, rest: 0.64, alert: true },
+    error: { speed: 39, rest: 0.61, alert: true }
+  };
+  const pace = motion === 'active' ? 1.6 : 1;
+
+  function makeGhost(track, key, state) {
+    const task = key.startsWith('task:');
+    const lane = node('div', 'antipet-ghost-lane' + (key === 'placeholder' ? ' antipet-ghost-placeholder' : ''));
+    const interactive = task || placement === 'top-edge' || key === 'placeholder';
+    const trigger = interactive ? button('antipet-ghost-btn') : node('div', 'antipet-ghost-body');
+    if (!task && interactive) trigger.setAttribute('aria-label', '戳一下幽灵');
+    const reaction = node('div', 'antipet-ghost-reaction');
+    const bob = node('div', 'antipet-ghost-bob');
+    const art = sprite.cloneNode(true);
+    bob.append(art, node('span', 'antipet-ghost-spark'));
+    reaction.append(bob);
+    trigger.append(reaction);
+    lane.append(trigger);
+    const ghost = { key, lane, trigger, state, listeners: [], speed: 0, brake: 1, gaze: {} };
+    lane.dataset.state = trigger.dataset.state = state;
+    if (animate()) {
+      lane.dataset.phase = 'enter';
+      listen(ghost.listeners, lane, 'animationend', (event) => {
+        if (event.target === lane && event.animationName === 'antipet-ghost-enter' && lane.dataset.phase === 'enter') {
+          delete lane.dataset.phase;
+        }
+      });
+    }
+    lane.style.setProperty('--ghost-delay', -random(0, 18).toFixed(2) + 's');
+    track.ghosts.set(key, ghost);
+    track.overlay.append(lane);
+    if (task) {
+      addCardControls(ghost.listeners, trigger, (focus) => taskCard(ghost, ghost.task, focus), true);
+      listen(ghost.listeners, trigger, 'click', () => {
+        if (ghost.exitTimer !== undefined) return;
+        closeCard();
+        jump(ghost.task, track.pane);
+      });
+    } else if (interactive) {
+      listen(ghost.listeners, trigger, 'click', () => poke(ghost));
+    }
+    if (interactive) {
+      listen(ghost.listeners, trigger, 'contextmenu', (event) => {
+        event.preventDefault();
+        poke(ghost);
+      });
+    }
+    return ghost;
+  }
+
+  function clearEmote(ghost) {
+    clearTimeout(ghost.emoteTimer);
+    ghost.emote?.remove();
+    ghost.emote = undefined;
+  }
+
+  function emote(ghost, kind, duration) {
+    clearEmote(ghost);
+    const el = node('span', 'antipet-ghost-emote');
+    el.dataset.kind = kind;
+    el.setAttribute('aria-hidden', 'true');
+    ghost.emote = el;
+    ghost.trigger.append(el);
+    ghost.emoteTimer = setTimeout(() => clearEmote(ghost), duration);
+  }
+
+  function poke(ghost) {
+    if (!hasRaf || document.hidden || ghost.exitTimer !== undefined) return;
+    clearTimeout(ghost.pokeTimer);
+    // Alternate identical keyframes so fast repeat pokes restart the reaction.
+    ghost.lane.dataset.poke = ghost.lane.dataset.poke === '1' ? '2' : '1';
+    emote(ghost, Math.random() < 0.65 ? 'heart' : 'sparkle', 650);
+    ghost.pokeTimer = setTimeout(() => { delete ghost.lane.dataset.poke; }, 650);
+  }
+
+  function typing(track) {
+    if (!hasRaf) return;
+    track.overlay.dataset.typing = '1';
+    const time = now();
+    if (time >= (track.nextTypingPulse ?? 0)) {
+      track.overlay.dataset.typingPulse = track.overlay.dataset.typingPulse === '1' ? '2' : '1';
+      track.nextTypingPulse = time + (motion === 'active' ? 280 : 420);
+    }
+    clearTimeout(track.typingTimer);
+    for (const ghost of track.ghosts.values()) eyes(ghost, 0, 1);
+    track.typingTimer = setTimeout(() => {
+      delete track.overlay.dataset.typing;
+      delete track.overlay.dataset.typingPulse;
+      for (const ghost of track.ghosts.values()) eyes(ghost, 0, 0);
+    }, 2000);
+  }
+
+  function eyes(ghost, x, y, closed = false) {
+    const scale = closed ? 0.1 : personalities[ghost.state].sleepy ? 0.55 : 1;
+    for (const [name, value] of [['look-x', x], ['look-y', y], ['eye-scale-y', scale]]) {
+      if (ghost.gaze[name] === value) continue;
+      ghost.gaze[name] = value;
+      ghost.lane.style.setProperty('--ghost-' + name, String(value));
+    }
+  }
+
+  function removeGhost(track, ghost) {
+    clearTimeout(ghost.exitTimer);
+    clearTimeout(ghost.pokeTimer);
+    clearEmote(ghost);
+    unlisten(ghost.listeners);
+    ghost.lane.remove();
+    track.ghosts.delete(ghost.key);
+    for (const [key, pair] of track.pairs) {
+      if (pair.a === ghost || pair.b === ghost) track.pairs.delete(key);
+    }
+  }
+
+  function exitGhost(track, ghost, kind) {
+    if (ghost.exitTimer !== undefined) return;
+    if (anchor === ghost.trigger) closeCard();
+    if (!animate()) {
+      removeGhost(track, ghost);
+      return;
+    }
+    if (document.activeElement === ghost.trigger) ghost.trigger.blur?.();
+    ghost.trigger.disabled = true;
+    ghost.lane.setAttribute('aria-hidden', 'true');
+    ghost.lane.dataset.phase = kind;
+    const duration = kind === 'hop' ? 420 : 340;
+    if (kind === 'hop') emote(ghost, 'sparkle', duration);
+    ghost.exitTimer = setTimeout(() => removeGhost(track, ghost), duration);
+  }
+
+  function revive(ghost) {
+    clearTimeout(ghost.exitTimer);
+    ghost.exitTimer = undefined;
+    ghost.trigger.disabled = false;
+    ghost.lane.removeAttribute?.('aria-hidden');
+    delete ghost.lane.dataset.phase;
+    clearEmote(ghost);
+  }
+
+  function layoutTrack(track) {
+    track.active = [...track.ghosts.values()].filter((ghost) => ghost.exitTimer === undefined);
+    track.overlay.style.setProperty('--ghost-count', String(track.active.length || 1));
+    track.active.forEach((ghost, index) => {
+      ghost.slot = (index + 1) / (track.active.length + 1);
+      ghost.lane.style.setProperty('--ghost-slot', String(ghost.slot));
+      if (!animate() || ghost.x === undefined) eyes(ghost, 0, track.overlay.dataset.typing ? 1 : 0);
+    });
+    updateFrames();
+  }
+
+  function trackBounds(track) {
+    const box = track.overlay.getBoundingClientRect?.();
+    if (!box?.width) return;
+    return { box, width: Math.max(1, box.width - (track.overflow ? overflowSpace : 0)) };
+  }
+
+  // Keep the 1D track in order when ghosts meet. At the edges or near the pointer,
+  // the other ghost gets more of the correction so a braked ghost stays clickable.
+  function separate(ghosts, gap, left, right) {
+    for (let pass = 0; pass < ghosts.length; pass++) {
+      for (let i = 1; i < ghosts.length; i++) {
+        const a = ghosts[i - 1];
+        const b = ghosts[i];
+        const overlap = gap - (b.x - a.x);
+        if (overlap <= 0) continue;
+        const weight = (ghost) => 0.05 + ghost.brake * (personalities[ghost.state].alert ? 0.25 : 1);
+        const share = weight(a) / (weight(a) + weight(b));
+        const moveA = clamp(overlap * share, Math.max(0, overlap - (right - b.x)), a.x - left);
+        a.x -= moveA;
+        b.x = Math.min(right, b.x + overlap - moveA);
+      }
+    }
+    // Finish dense layouts with a bounded pass so the sprites always fit.
+    for (let i = ghosts.length - 2; i >= 0; i--) ghosts[i].x = Math.min(ghosts[i].x, ghosts[i + 1].x - gap);
+    for (let i = 0; i < ghosts.length; i++) ghosts[i].x = Math.max(ghosts[i].x, left + i * gap);
+  }
+
+  function encounters(track, ghosts, gap, left, right, time) {
+    for (let i = 1; i < ghosts.length; i++) {
+      const a = ghosts[i - 1];
+      const b = ghosts[i];
+      const key = [a.key, b.key].sort().join('|');
+      if (b.x - a.x > gap + 7 || a.brake < 0.5 || b.brake < 0.5
+          || a.encounterUntil > time || b.encounterUntil > time || track.pairs.get(key)?.until > time
+          || a.speed <= b.speed + 3) continue;
+      track.pairs.set(key, { a, b, until: time + (motion === 'active' ? 6600 : 7400) });
+      for (const [ghost, direction] of [[a, 1], [b, -1]]) {
+        ghost.encounterUntil = time + 550;
+        ghost.encounterLook = direction;
+        ghost.speed = 0;
+        if (!personalities[ghost.state].alert) {
+          ghost.target = clamp(ghost.x - direction * random(45, 100), left, right);
+          ghost.restUntil = ghost.encounterUntil;
+        }
+        emote(ghost, i % 2 ? 'heart' : 'sparkle', 740);
+      }
+    }
+  }
+
+  function moveTrack(track, { box, width }, time, dt) {
+    const ghosts = track.active;
+    ghosts.sort((a, b) => (a.x ?? a.slot * width) - (b.x ?? b.slot * width));
+    const alertIndices = ghosts.flatMap((ghost, i) => personalities[ghost.state].alert ? [i] : []);
+    const spriteSize = Math.min(size, width / (ghosts.length * 1.25));
+    const gap = spriteSize * 1.25;
+    const left = spriteSize / 2;
+    const right = width - gap / 2;
+    if (track.spriteSize !== spriteSize) {
+      track.spriteSize = spriteSize;
+      track.overlay.style.setProperty('--ghost-width', spriteSize + 'px');
+    }
+    if (!track.overlay.dataset.roaming) track.overlay.dataset.roaming = '1';
+    for (const ghost of ghosts) {
+      ghost.x = clamp(ghost.x ?? ghost.slot * width, left, right);
+      ghost.blinkAt ??= time + random(3200, 6500);
+    }
+    const alertTargets = new Map();
+    if (alertIndices.length) {
+      const firstAlert = alertIndices[0];
+      const lastAlert = alertIndices.at(-1);
+      const halfSpan = (lastAlert - firstAlert) * gap / 2;
+      const bandInset = Math.min(8, width * 0.04);
+      const halfBand = Math.max(width * 0.18 - bandInset, halfSpan);
+      // Widen the band to fit the alerts while reserving slots for their neighbors.
+      const minAlertX = left + firstAlert * gap;
+      const maxAlertX = right - (ghosts.length - 1 - lastAlert) * gap;
+      const center = clamp(width / 2, minAlertX + halfSpan, maxAlertX - halfSpan);
+      const bandLeft = Math.max(minAlertX, center - halfBand);
+      const bandRight = Math.min(maxAlertX, center + halfBand);
+      let previousIndex = firstAlert;
+      let previousTarget = bandLeft;
+      for (const i of alertIndices) {
+        const ideal = center + (i - (firstAlert + lastAlert) / 2) * (gap + 9) + Math.sin(time / 1600) * 9;
+        const minTarget = previousTarget + (i - previousIndex) * gap;
+        const maxTarget = bandRight - (lastAlert - i) * gap;
+        const target = clamp(ideal, minTarget, maxTarget);
+        alertTargets.set(ghosts[i], target);
+        previousIndex = i;
+        previousTarget = target;
+      }
+    }
+    const typingNow = track.overlay.dataset.typing === '1';
+    const centerY = placement === 'inside' ? box.top + box.height / 2 : box.bottom - 5 - spriteSize / 2;
+
+    for (const [index, ghost] of ghosts.entries()) {
+      const personality = personalities[ghost.state];
+      const dx = pointer ? pointer.x - (box.left + ghost.x) : 0;
+      const dy = pointer ? pointer.y - centerY : 0;
+      const distance = pointer ? Math.hypot(dx, dy) : Infinity;
+      const hovered = distance <= spriteSize / 2 + 3;
+      const stopDistance = spriteSize / 2 + 5;
+      const brake = anchor === ghost.trigger ? 0 : clamp((distance - stopDistance) / (36 - stopDistance), 0, 1);
+      ghost.brake += (brake - ghost.brake) * Math.min(1, dt * 16);
+      if (hovered) {
+        if (!ghost.lane.dataset.hovered) ghost.lane.dataset.hovered = '1';
+      } else if (ghost.lane.dataset.hovered) delete ghost.lane.dataset.hovered;
+      const meeting = ghost.encounterUntil > time;
+      if (personality.alert) ghost.target = alertTargets.get(ghost);
+      else if (!meeting) {
+        const remaining = (ghost.target ?? ghost.x) - ghost.x;
+        const direction = Math.sign(remaining);
+        const neighbor = direction && ghosts[index + direction];
+        const blocked = neighbor && Math.abs(neighbor.x - ghost.x) <= gap + 1;
+        if (blocked && ghost.brake > 0.9) ghost.blockedSince ??= time;
+        else ghost.blockedSince = undefined;
+        if (blocked && time - ghost.blockedSince > 650) {
+          ghost.target = clamp(ghost.x - direction * random(45, 100), left, right);
+          ghost.blockedSince = undefined;
+        } else if (ghost.target !== undefined && Math.abs(remaining) < 1.2) {
+          ghost.target = undefined;
+          ghost.restUntil = time + (Math.random() < personality.rest ? random(1200, 3500) : 0);
+        }
+        if (ghost.target === undefined && !(ghost.restUntil > time)) {
+          const half = (left + right) / 2;
+          ghost.target = ghost.x < half ? random(half, right) : random(left, half);
+        }
+      }
+      const target = clamp(ghost.target ?? ghost.x, left, right);
+      const speed = meeting ? 0 : clamp((target - ghost.x) * 2.4, -personality.speed * pace, personality.speed * pace);
+      ghost.speed += (speed * ghost.brake - ghost.speed) * Math.min(1, dt * (brake === 0 ? 20 : 6));
+      ghost.x = clamp(ghost.x + ghost.speed * dt, left, right);
+      const blink = time >= ghost.blinkAt;
+      if (time >= ghost.blinkAt + 120) ghost.blinkAt = time + random(3200, 6500);
+      eyes(ghost, distance < 36 ? Math.sign(Math.trunc(dx / 3)) : meeting ? ghost.encounterLook
+        : Math.abs(ghost.speed) > 2 ? Math.sign(ghost.speed) : 0,
+      typingNow ? 1 : distance < 36 ? Math.sign(Math.trunc(dy / 5)) : 0, blink);
+    }
+    separate(ghosts, gap, left, right);
+    encounters(track, ghosts, gap, left, right, time);
+    let anchorMoved = false;
+    for (const ghost of ghosts) {
+      if (!ghost.lane.dataset.positioned) ghost.lane.dataset.positioned = '1';
+      const x = ghost.x.toFixed(2) + 'px';
+      if (ghost.lastX !== x) {
+        ghost.lastX = x;
+        ghost.lane.style.setProperty('--ghost-x', x);
+        if (anchor === ghost.trigger) anchorMoved = true;
+      }
+    }
+    return anchorMoved;
+  }
+
+  function frame(timestamp) {
+    raf = undefined;
+    if (!animate() || window.__antipetComposerGhostsCleanup !== cleanup) return;
+    const time = Number.isFinite(timestamp) ? timestamp : now();
+    const dt = lastFrame === undefined ? 1 / 60 : clamp((time - lastFrame) / 1000, 0, 0.04);
+    lastFrame = time;
+    // Read geometry for all panes before writing positions to any of them.
+    const tracks = [...mounted.values()].filter((track) => track.active?.length);
+    const bounds = tracks.map(trackBounds);
+    let anchorMoved = false;
+    tracks.forEach((track, i) => {
+      if (bounds[i] && moveTrack(track, bounds[i], time, dt)) anchorMoved = true;
+    });
+    if (anchorMoved) placeCard();
+    updateFrames();
+  }
+
+  function stopFrames() {
+    if (raf !== undefined) window.cancelAnimationFrame?.(raf);
+    raf = lastFrame = undefined;
+  }
+
+  function updateFrames() {
+    if (animate() && [...mounted.values()].some((track) => track.active?.length)) {
+      if (raf === undefined) raf = window.requestAnimationFrame(frame);
+    } else {
+      stopFrames();
+    }
+  }
+
+  function syncMotion() {
+    if (document.hidden) {
+      pointer = undefined;
+      stopFrames();
+      return;
+    }
+    if (motion === 'still' || reduced?.matches) {
+      pointer = undefined;
+      if (fadingAnchor) hideCard();
+      for (const track of mounted.values()) {
+        delete track.overlay.dataset.roaming;
+        for (const ghost of [...track.ghosts.values()]) {
+          if (ghost.exitTimer !== undefined) removeGhost(track, ghost);
+          else {
+            ghost.x = ghost.target = ghost.blinkAt = undefined;
+            ghost.speed = 0;
+            ghost.brake = 1;
+            delete ghost.lane.dataset.phase;
+            delete ghost.lane.dataset.hovered;
+            delete ghost.lane.dataset.positioned;
+          }
+        }
+        layoutTrack(track);
+      }
+    }
+    updateFrames();
+  }
+
+  function unmountTrack(track) {
+    if (anchor && track.overlay.contains(anchor)) closeCard(true);
+    if (fadingAnchor && track.overlay.contains(fadingAnchor)) closeCard(true);
+    clearTimeout(track.typingTimer);
+    unlisten(track.listeners);
+    unlisten(track.overflowListeners ?? []);
+    for (const ghost of track.ghosts.values()) removeGhost(track, ghost);
+    track.overlay.remove();
+  }
+
+  function hideCard() {
+    clearTimeout(cardFadeTimer);
+    fadingAnchor = undefined;
+    if (!popover) return;
+    popover.hidden = true;
+    delete popover.dataset.phase;
+    unlisten(cardItems);
+  }
+
+  function closeCard(immediate = false) {
     clearTimeout(hideTimer);
-    if (popover) popover.hidden = true;
+    if (immediate || !animate()) hideCard();
+    else if (anchor) {
+      fadingAnchor = anchor;
+      popover.dataset.phase = 'exit';
+      popover.inert = true;
+      cardFadeTimer = setTimeout(hideCard, 180);
+    }
     anchor?.setAttribute('aria-expanded', 'false');
     anchor = undefined;
   }
 
   function scheduleClose() {
+    if (!anchor) return;
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
       if (!popover?.contains(document.activeElement)) closeCard();
@@ -139,38 +545,48 @@
 
   function placeCard() {
     if (!anchor || popover.hidden) return;
+    const bounds = anchor.getBoundingClientRect?.();
+    if (!bounds) return;
     const gap = 6;
     const verticalGap = 8;
     const viewport = document.documentElement;
     popover.style.maxWidth = Math.max(0, Math.min(300, viewport.clientWidth - gap * 2)) + 'px';
-    popover.style.maxHeight = Math.max(0, viewport.clientHeight - verticalGap * 2) + 'px';
-    const bounds = anchor.getBoundingClientRect();
-    const box = popover.getBoundingClientRect();
+    const box = popover.getBoundingClientRect?.();
+    if (!box) return;
     const left = bounds.left + (bounds.width - box.width) / 2;
-    const above = bounds.top - box.height - verticalGap;
-    const flip = above < verticalGap;
+    const roomAbove = bounds.top - verticalGap * 2;
     const below = Math.max(verticalGap, Math.min(bounds.bottom + verticalGap, viewport.clientHeight - verticalGap));
-    if (flip) popover.style.maxHeight = Math.max(0, viewport.clientHeight - below - verticalGap) + 'px';
+    const roomBelow = viewport.clientHeight - below - verticalGap;
+    // Measure unclipped content so a card clipped below the trigger cannot keep flipping sides.
+    const height = Math.max(box.height, (popover.scrollHeight ?? 0) + (popover.offsetHeight ?? 0) - (popover.clientHeight ?? 0));
+    const flip = height > roomAbove && roomBelow > roomAbove;
+    const available = Math.max(0, flip ? roomBelow : roomAbove);
+    popover.style.maxHeight = available + 'px';
     popover.style.visibility = flip && below <= bounds.bottom ? 'hidden' : '';
     popover.style.left = Math.max(gap, Math.min(left, viewport.clientWidth - box.width - gap)) + 'px';
-    popover.style.top = (flip ? below : Math.min(above, viewport.clientHeight - box.height - verticalGap)) + 'px';
+    popover.style.top = (flip ? below : Math.max(verticalGap, bounds.top - Math.min(height, available) - verticalGap)) + 'px';
   }
 
   function openCard(trigger, label, content, focus = false) {
     clearTimeout(hideTimer);
+    clearTimeout(cardFadeTimer);
+    fadingAnchor = undefined;
     if (!popover) {
       popover = node('div', 'antipet-ghost-popover');
       popover.id = 'antipet-ghost-popover';
       popover.setAttribute('role', 'group');
-      popover.addEventListener('mouseenter', () => clearTimeout(hideTimer));
-      popover.addEventListener('mouseleave', scheduleClose);
-      popover.addEventListener('focusout', scheduleClose);
+      listen(cardListeners, popover, 'mouseenter', () => clearTimeout(hideTimer));
+      listen(cardListeners, popover, 'mouseleave', scheduleClose);
+      listen(cardListeners, popover, 'focusout', scheduleClose);
       document.body.append(popover);
     }
     if (anchor !== trigger) anchor?.setAttribute('aria-expanded', 'false');
     anchor = trigger;
     trigger.setAttribute('aria-expanded', 'true');
     popover.setAttribute('aria-label', label);
+    popover.dataset.motion = animate() ? motion : 'still';
+    popover.dataset.phase = 'open';
+    popover.inert = false;
     popover.replaceChildren(...content);
     popover.hidden = false;
     placeCard();
@@ -223,11 +639,31 @@
         }),
         signal: aborter.signal
       });
-      return res.ok;
+      return res.ok && (typeof res.json !== 'function' || (await res.json()).dismissed === true);
     } catch {
       return false;
     } finally {
       dismissRequests.delete(aborter);
+    }
+  }
+
+  const taskVersion = (task) => task.state + ':' + task.updatedAtMs;
+
+  async function dismissWithHop(task) {
+    if (!animate()) return dismiss(task);
+    const cid = task.conversationId;
+    const version = taskVersion(task);
+    if (interactiveDismissals.get(cid)?.version === version) return;
+    // The hub can publish the removal over SSE before the POST finishes.
+    const intent = { version, confirmed: false };
+    interactiveDismissals.set(cid, intent);
+    const dismissed = await dismiss(task);
+    if (interactiveDismissals.get(cid) !== intent) return;
+    if (dismissed) {
+      intent.confirmed = true;
+      syncComposers();
+    } else {
+      interactiveDismissals.delete(cid);
     }
   }
 
@@ -277,7 +713,7 @@
         }
       }
       if (arrived(cid) || (selectedTab?.isConnected && selectedTab.getAttribute('aria-selected') === 'true')) {
-        if (task.state === 'ready') void dismiss(task);
+        if (task.state === 'ready') void dismissWithHop(task);
         scheduleSync();
       } else if (Date.now() - started < 600) {
         const id = setTimeout(() => {
@@ -291,7 +727,10 @@
     scheduleSync();
   }
 
-  function taskCard(trigger, task, focus) {
+  function taskCard(ghost, task, focus) {
+    if (ghost.exitTimer !== undefined) return;
+    const { trigger } = ghost;
+    unlisten(cardItems);
     const title = node('div', 'antipet-ghost-title', task.title);
     const meta = node('div', 'antipet-ghost-meta');
     if (task.project) meta.append(node('span', '', task.project));
@@ -312,89 +751,145 @@
     if (note) content.push(node('div', 'antipet-ghost-note', note));
     const hide = button('antipet-ghost-dismiss', '×');
     hide.setAttribute('aria-label', '清除提醒');
-    hide.addEventListener('click', async () => {
-      closeCard();
+    listen(cardItems, hide, 'click', () => {
       trigger.focus();
       closeCard();
-      await dismiss(task);
+      void dismissWithHop(task);
     });
     content.push(node('div', 'antipet-ghost-hint', '点击幽灵打开对话'), hide);
     openCard(trigger, task.title, content, focus);
   }
 
-  function addCardControls(trigger, open, hover) {
+  function addCardControls(scope, trigger, open, hover) {
     trigger.setAttribute('aria-controls', 'antipet-ghost-popover');
     trigger.setAttribute('aria-expanded', 'false');
     if (hover) {
-      trigger.addEventListener('mouseenter', () => open(false));
-      trigger.addEventListener('focus', () => open(false));
+      listen(scope, trigger, 'mouseenter', () => open(false));
+      listen(scope, trigger, 'focus', () => open(false));
     }
-    trigger.addEventListener('mouseleave', scheduleClose);
-    trigger.addEventListener('blur', scheduleClose);
-    trigger.addEventListener('keydown', (event) => {
+    listen(scope, trigger, 'mouseleave', scheduleClose);
+    listen(scope, trigger, 'blur', scheduleClose);
+    listen(scope, trigger, 'keydown', (event) => {
       if (event.key !== 'ArrowDown') return;
       event.preventDefault();
       open(true);
     });
   }
 
-  function renderLive(overlay, pane, current) {
-    const tasks = snapshot?.tasks ?? [];
-    const online = Boolean(snapshot);
-    const key = JSON.stringify([online, tasks, current]);
-    if (rendered.get(overlay) === key) return;
-    rendered.set(overlay, key);
-    const focused = document.activeElement;
-    let restore;
-    if (focused && overlay.contains(focused)) restore = focused;
-    else if (anchor && overlay.contains(anchor) && popover.contains(focused)) restore = anchor;
-    if (anchor && overlay.contains(anchor)) closeCard();
-    overlay.dataset.bridge = online ? 'online' : 'offline';
-    const lanes = [];
-    for (const task of tasks.slice(0, injected.maxGhosts)) {
-      const lane = element('antipet-ghost-lane');
-      const trigger = button('antipet-ghost-btn');
-      trigger.dataset.state = task.state;
-      trigger.dataset.cid = task.conversationId;
-      if (task.isBtw) trigger.dataset.btw = '1';
-      if (current.includes(task.conversationId)) trigger.setAttribute('aria-current', 'true');
-      trigger.setAttribute('aria-label', task.title + ' · ' + status[task.state][0]);
-      trigger.append(spriteDrift());
-      const badge = status[task.state][1];
-      if (badge) trigger.append(node('span', 'antipet-ghost-badge', badge));
-      addCardControls(trigger, (focus) => taskCard(trigger, task, focus), true);
-      trigger.addEventListener('click', () => { closeCard(); jump(task, pane); });
-      lane.append(trigger);
-      lanes.push(lane);
+  function updateTask(ghost, task, current) {
+    const { lane, trigger } = ghost;
+    trigger.dataset.cid = task.conversationId;
+    if (ghost.state !== task.state) {
+      ghost.state = lane.dataset.state = trigger.dataset.state = task.state;
+      ghost.target = ghost.restUntil = undefined;
     }
-    if (tasks.length > injected.maxGhosts) {
-      const extra = tasks.slice(injected.maxGhosts);
-      const lane = element('antipet-ghost-lane');
-      const trigger = button('antipet-ghost-overflow-btn', '+' + extra.length);
-      trigger.setAttribute('aria-label', '更多对话 · ' + extra.length);
-      const open = (focus) => {
-        const options = extra.map((task) => {
+    if (task.isBtw) trigger.dataset.btw = '1';
+    else delete trigger.dataset.btw;
+    if (current) trigger.setAttribute('aria-current', 'true');
+    else trigger.removeAttribute?.('aria-current');
+    const changed = !ghost.task || JSON.stringify(ghost.task) !== JSON.stringify(task);
+    ghost.task = task;
+    if (!changed) return;
+    trigger.setAttribute('aria-label', task.title + ' · ' + status[task.state][0]);
+    updateBadge(ghost, 'antipet-ghost-badge', status[task.state][1]);
+    if (anchor === trigger) taskCard(ghost, task, popover.contains(document.activeElement));
+  }
+
+  function updateBadge(ghost, className, label) {
+    if (!label && className !== 'antipet-ghost-offline-dot') {
+      ghost.badge?.remove();
+      ghost.badge = undefined;
+      return;
+    }
+    if (!ghost.badge) {
+      ghost.badge = node('span', className, label);
+      ghost.trigger.append(ghost.badge);
+    } else {
+      ghost.badge.className = className;
+      if (ghost.badge.textContent !== label) ghost.badge.textContent = label;
+    }
+  }
+
+  function updateOverflow(track, extra) {
+    if (!extra.length) {
+      if (!track.overflow) return;
+      if (anchor === track.overflow) closeCard();
+      unlisten(track.overflowListeners);
+      track.overflow.remove();
+      track.overflow = track.openOverflow = undefined;
+      track.extra = [];
+      delete track.overlay.dataset.overflow;
+      return;
+    }
+    const changed = JSON.stringify(extra) !== JSON.stringify(track.extra);
+    track.extra = extra;
+    if (!track.overflow) {
+      const trigger = button('antipet-ghost-overflow-btn');
+      track.overflow = trigger;
+      track.overflowListeners = [];
+      const open = (focus, cid) => {
+        unlisten(cardItems);
+        const options = track.extra.map((task) => {
           const item = button('antipet-ghost-overflow-item', task.title + ' · ' + status[task.state][0]);
-          item.addEventListener('click', () => { closeCard(); jump(task, pane); });
+          item.dataset.cid = task.conversationId;
+          listen(cardItems, item, 'click', () => { closeCard(); jump(task, track.pane); });
           return item;
         });
-        openCard(trigger, '更多对话', options, focus);
+        openCard(trigger, '更多对话', options);
+        if (focus) (options.find((item) => item.dataset.cid === cid) ?? options[0])?.focus();
       };
-      addCardControls(trigger, open, false);
-      trigger.addEventListener('click', () => { if (anchor === trigger) closeCard(); else open(true); });
-      lane.append(trigger);
-      lanes.push(lane);
+      track.openOverflow = open;
+      addCardControls(track.overflowListeners, trigger, open, false);
+      listen(track.overflowListeners, trigger, 'click', () => { if (anchor === trigger) closeCard(); else open(true); });
+      track.overlay.append(trigger);
+      track.overlay.dataset.overflow = '1';
     }
+    const label = '+' + extra.length;
+    if (track.overflow.textContent !== label) {
+      track.overflow.textContent = label;
+      track.overflow.setAttribute('aria-label', '更多对话 · ' + extra.length);
+    }
+    if (changed && anchor === track.overflow) {
+      const focused = document.activeElement;
+      track.openOverflow(popover.contains(focused), focused?.dataset.cid);
+    }
+  }
+
+  function renderLive(track, current) {
+    const allTasks = snapshot?.tasks ?? [];
+    const online = Boolean(snapshot);
+    track.overlay.dataset.bridge = online ? 'online' : 'offline';
+    const tasks = allTasks.filter((task) => {
+      const intent = interactiveDismissals.get(task.conversationId);
+      return !intent?.confirmed || intent.version !== taskVersion(task);
+    });
+    const keep = new Set();
+    for (const task of tasks.slice(0, injected.maxGhosts)) {
+      const key = 'task:' + task.conversationId;
+      keep.add(key);
+      const ghost = track.ghosts.get(key) ?? makeGhost(track, key, task.state);
+      if (ghost.exitTimer !== undefined) revive(ghost);
+      updateTask(ghost, task, current.includes(task.conversationId));
+    }
+    const extra = tasks.slice(injected.maxGhosts);
+    updateOverflow(track, extra);
     if (!tasks.length && (!online || !injected.hideWhenIdle)) {
-      const lane = element('antipet-ghost-lane antipet-ghost-placeholder');
-      lane.dataset.state = 'idle';
-      lane.setAttribute('aria-label', online ? '待机' : 'Ghost Hub 离线');
-      lane.append(spriteDrift(), node('span', online ? 'antipet-ghost-badge' : 'antipet-ghost-offline-dot', online ? 'Zz' : ''));
-      lanes.push(lane);
+      keep.add('placeholder');
+      const ghost = track.ghosts.get('placeholder') ?? makeGhost(track, 'placeholder', 'idle');
+      if (ghost.exitTimer !== undefined) revive(ghost);
+      ghost.lane.setAttribute('aria-label', online ? '待机' : 'Ghost Hub 离线');
+      ghost.trigger.setAttribute('aria-label', online ? '戳一下待机幽灵' : '戳一下幽灵 · Ghost Hub 离线');
+      updateBadge(ghost, online ? 'antipet-ghost-badge' : 'antipet-ghost-offline-dot', online ? 'Zz' : '');
     }
-    overlay.replaceChildren(...lanes);
-    if (restore?.dataset.cid) overlay.querySelector('[data-cid="' + restore.dataset.cid + '"]')?.focus();
-    else if (restore?.className === 'antipet-ghost-overflow-btn') overlay.querySelector('.antipet-ghost-overflow-btn')?.focus();
+    for (const [key, ghost] of track.ghosts) {
+      if (keep.has(key)) continue;
+      const cid = ghost.task?.conversationId;
+      const intent = interactiveDismissals.get(cid);
+      const dismissed = intent && intent.version === taskVersion(ghost.task)
+        && !extra.some((task) => task.conversationId === cid);
+      exitGhost(track, ghost, dismissed ? 'hop' : 'exit');
+    }
+    layoutTrack(track);
   }
 
   function acceptEvent(event) {
@@ -408,6 +903,10 @@
         && Object.hasOwn(status, task.state) && task.state !== 'idle') };
       retryDelay = 1500;
       syncComposers();
+      const versions = new Map(snapshot.tasks.map((task) => [task.conversationId, taskVersion(task)]));
+      for (const [cid, intent] of interactiveDismissals) {
+        if (intent.version !== versions.get(cid)) interactiveDismissals.delete(cid);
+      }
     } catch {
       // A malformed event is isolated from subsequent frames on the same stream.
     }
@@ -463,7 +962,8 @@
     pendingJumps.clear();
     for (const aborter of dismissRequests) aborter.abort();
     dismissRequests.clear();
-    closeCard();
+    closeCard(true);
+    interactiveDismissals.clear();
     snapshot = undefined;
     retryDelay = 1500;
   }
@@ -493,27 +993,31 @@
       ancestor !== composer && ancestor.contains(composer)));
     const routeCids = live ? pathCids(window.location.pathname) : [];
 
-    for (const [composer, overlay] of mounted) {
+    for (const [composer, track] of mounted) {
       if (composers.includes(composer)) continue;
-      if (anchor && overlay.contains(anchor)) closeCard();
-      overlay.remove();
+      unmountTrack(track);
       mounted.delete(composer);
     }
 
     for (const [index, composer] of composers.entries()) {
-      const overlay = mounted.get(composer) ?? createOverlay(composer);
+      const track = mounted.get(composer) ?? createOverlay(composer);
+      const { overlay } = track;
+      if (overlay.parentElement !== composer) composer.append(overlay);
+      mounted.set(composer, track);
       const pane = composer.closest('[data-pane-id], .agy-sheet, .agy-inset-shell, main') || document;
+      track.pane = pane;
       const working = composer.querySelector('[data-testid="input-cancel-button"]')
         || pane.querySelector('[data-testid="status-loading-spinner"], [data-testid="input-cancel-button"]');
       const state = working ? 'working' : 'idle';
       if (overlay.dataset.state !== state) overlay.dataset.state = state;
       if (live) {
         const paneRoute = routeCids.length === composers.length ? [routeCids[index]] : routeCids;
-        renderLive(overlay, pane, currentCids(composer, pane, paneRoute));
+        renderLive(track, currentCids(composer, pane, paneRoute));
+      } else if (!track.active) {
+        layoutTrack(track);
       }
-      if (overlay.parentElement !== composer) composer.append(overlay);
-      mounted.set(composer, overlay);
     }
+    updateFrames();
   }
 
   function scheduleSync() {
@@ -535,7 +1039,15 @@
         void connect();
       }
     }
+    syncMotion();
   }
+
+  function trackPointer(event) {
+    if (event.pointerType === 'touch' || !animate()) return;
+    pointer = { x: event.clientX, y: event.clientY };
+  }
+
+  function clearPointer() { pointer = undefined; }
 
   const observer = new MutationObserver(scheduleSync);
 
@@ -548,12 +1060,18 @@
       attributes: live,
       ...(live ? { attributeFilter: ['data-selected', 'data-cascade-id', 'data-conversation-id', 'href', 'aria-selected'] } : {})
     });
+    if (hasRaf) {
+      listen(listeners, document, 'pointermove', trackPointer, { passive: true });
+      listen(listeners, document.documentElement, 'pointerleave', clearPointer);
+      listen(listeners, window, 'blur', clearPointer);
+      listen(listeners, reduced, 'change', syncMotion);
+    }
     if (live) {
-      document.addEventListener('pointerdown', outsideCard);
-      document.addEventListener('keydown', escapeCard);
-      window.addEventListener('popstate', scheduleSync);
-      window.addEventListener('resize', placeCard);
-      window.addEventListener('scroll', placeCard, true);
+      listen(listeners, document, 'pointerdown', outsideCard);
+      listen(listeners, document, 'keydown', escapeCard);
+      listen(listeners, window, 'popstate', scheduleSync);
+      listen(listeners, window, 'resize', placeCard);
+      listen(listeners, window, 'scroll', placeCard, true);
       void connect();
     }
   }
@@ -563,18 +1081,14 @@
     observer.disconnect();
     clearTimeout(timer);
     timer = undefined;
-    document.removeEventListener('DOMContentLoaded', start);
-    document.removeEventListener('visibilitychange', syncVisibility);
+    stopFrames();
+    unlisten(listeners);
     if (live) {
       disconnect();
+      unlisten(cardListeners);
       popover?.remove();
-      document.removeEventListener('pointerdown', outsideCard);
-      document.removeEventListener('keydown', escapeCard);
-      window.removeEventListener('popstate', scheduleSync);
-      window.removeEventListener('resize', placeCard);
-      window.removeEventListener('scroll', placeCard, true);
     }
-    for (const overlay of mounted.values()) overlay.remove();
+    for (const track of mounted.values()) unmountTrack(track);
     mounted.clear();
     document.querySelectorAll(overlaySelector).forEach((overlay) => overlay.remove());
     delete document.documentElement.dataset.antipetHidden;
@@ -582,9 +1096,9 @@
   }
 
   window.__antipetComposerGhostsCleanup = cleanup;
-  document.addEventListener('visibilitychange', syncVisibility);
+  listen(listeners, document, 'visibilitychange', syncVisibility);
   if (document.body) start();
-  else document.addEventListener('DOMContentLoaded', start, { once: true });
+  else listen(listeners, document, 'DOMContentLoaded', start, { once: true });
   syncVisibility();
   if (typeof ctx !== 'undefined') ctx?.onCleanup?.(cleanup);
 })();

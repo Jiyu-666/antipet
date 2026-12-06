@@ -439,3 +439,642 @@ test('raw JS template executes without ctx and uses defaults', () => {
   assert.equal(overlay.dataset.motion, 'calm');
   browser.window.__antipetComposerGhostsCleanup();
 });
+
+function animatedBrowser(t, config = {}, random = () => 0.5) {
+  const listeners = new Map();
+  const timers = new Map();
+  const frames = new Map();
+  const observers = [];
+  const dismissals = [];
+  const streams = [];
+  let nextId = 0;
+  let now = 0;
+  let seq = 0;
+  const registerEvents = (target) => Object.assign(target, {
+    addEventListener(type, callback) {
+      if (!listeners.has(target)) listeners.set(target, new Map());
+      const events = listeners.get(target);
+      if (!events.has(type)) events.set(type, new Set());
+      events.get(type).add(callback);
+    },
+    removeEventListener(type, callback) {
+      const events = listeners.get(target);
+      const callbacks = events?.get(type);
+      callbacks?.delete(callback);
+      if (callbacks?.size === 0) events.delete(type);
+      if (events?.size === 0) listeners.delete(target);
+    }
+  });
+  const fire = (target, type, fields = {}, bubbles = false) => {
+    const event = {
+      target, defaultPrevented: false, ...fields,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { bubbles = false; }
+    };
+    for (let el = target; el; el = bubbles ? el.parentElement : null) {
+      for (const callback of [...(listeners.get(el)?.get(type) ?? [])]) callback(event);
+    }
+    return event;
+  };
+  class AnimatedElement extends Element {
+    constructor(tag) {
+      super(tag);
+      registerEvents(this);
+    }
+    get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
+    getAttribute(name) { return this.attributes[name] ?? null; }
+    removeAttribute(name) { delete this.attributes[name]; }
+    matches(selector) {
+      if (selector.startsWith('.')) return this.className.split(' ').includes(selector.slice(1));
+      const attr = selector.match(/^\[data-([a-z-]+)="([^"]+)"\]$/);
+      if (attr) return this.dataset[attr[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase())] === attr[2];
+      return super.matches(selector);
+    }
+    getBoundingClientRect() {
+      if (this.bounds) return this.bounds;
+      if (this.matches('.antipet-ghost-btn')) {
+        return { left: 100 + (ghostX(this) || 100) - 11, top: 100, bottom: 122, width: 22, height: 22 };
+      }
+      if (this.matches('.antipet-ghost-popover')) return { width: 140, height: 60 };
+      return { left: 100, top: 95, bottom: 127, width: 440, height: 32 };
+    }
+    cloneNode(deep) {
+      const clone = new AnimatedElement(this.tagName);
+      clone.attributes = { ...this.attributes };
+      if (deep) clone.append(...this.children.map((child) => child.cloneNode(true)));
+      return clone;
+    }
+    prepend(node) {
+      node.remove();
+      node.parentElement = this;
+      this.children.unshift(node);
+    }
+    replaceChildren(...nodes) {
+      for (const child of [...this.children]) child.remove();
+      this.append(...nodes);
+    }
+    click() { if (!this.disabled) return fire(this, 'click'); }
+    focus() {
+      if (document.activeElement === this) return;
+      document.activeElement = this;
+      fire(this, 'focus');
+    }
+    blur() {
+      if (document.activeElement === this) document.activeElement = document.body;
+      fire(this, 'blur');
+    }
+  }
+  const media = registerEvents({ matches: false });
+  const window = registerEvents({
+    requestAnimationFrame: (callback) => (frames.set(++nextId, callback), nextId),
+    cancelAnimationFrame: (id) => frames.delete(id),
+    performance: { now: () => now },
+    matchMedia: () => media,
+    getComputedStyle: () => ({ position: 'static', visibility: 'visible' }),
+    location: { pathname: '/' },
+    history: { pushState: (_, __, pathname) => { window.location.pathname = pathname; } },
+    dispatchEvent: (event) => fire(window, event.type)
+  });
+  const body = new AnimatedElement('body');
+  const document = registerEvents({
+    body, hidden: false, activeElement: body,
+    documentElement: Object.assign(new AnimatedElement('html'), { clientWidth: 900, clientHeight: 700 }),
+    createElement: (tag) => new AnimatedElement(tag),
+    createElementNS: (_, tag) => new AnimatedElement(tag),
+    querySelectorAll: (selector) => body.querySelectorAll(selector),
+    querySelector: (selector) => body.querySelector(selector)
+  });
+  let fetchDismiss = async () => ({ ok: true, json: async () => ({ dismissed: true }) });
+  const fetch = async (url, options) => {
+    if (url.endsWith('/dismiss')) {
+      dismissals.push(JSON.parse(options.body));
+      return fetchDismiss(options);
+    }
+    assert.ok(url.endsWith('/events'));
+    return {
+      ok: true,
+      body: new ReadableStream({ start(controller) {
+        streams.push({ controller, signal: options.signal });
+        options.signal.addEventListener('abort', () => {
+          try { controller.close(); } catch { /* already failed */ }
+        }, { once: true });
+      } })
+    };
+  };
+  const globals = {
+    window, document, fetch, TextDecoder, AbortController, PopStateEvent: Event,
+    Date: class extends Date { static now() { return now; } },
+    Math: Object.assign(Object.create(Math), { random }),
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe() { this.connected = true; }
+      disconnect() { this.connected = false; }
+    },
+    setTimeout: (callback, delay) => (timers.set(++nextId, { callback, due: now + delay, delay }), nextId),
+    clearTimeout: (id) => timers.delete(id)
+  };
+  const composer = () => {
+    const el = new AnimatedElement('div');
+    el.className = 'surface-composer';
+    body.append(el);
+    return el;
+  };
+  const first = composer();
+  const script = fs.readFileSync(path.join(root, 'modules/composer-ghosts/ghosts.js'), 'utf8')
+    .replace("'__ANTIPET_GHOSTS_CONFIG__'", JSON.stringify({
+      ...defaults, port: 47922, uiToken: 'test-token', maxGhosts: 6, hideWhenIdle: true, ...config
+    }));
+  const execute = () => runInNewContext(script, globals);
+  const cleanup = () => window.__antipetComposerGhostsCleanup?.();
+  t.after(cleanup);
+  execute();
+  return {
+    document, window, first, composer, frames, timers, listeners, observers, streams, dismissals, fire, execute, cleanup,
+    setDismiss(handler) { fetchDismiss = handler; },
+    overlay: (el = first) => el.querySelector('.antipet-composer-ghosts'),
+    async snapshot(tasks) {
+      streams.at(-1).controller.enqueue(new TextEncoder().encode('event: snapshot\ndata: '
+        + JSON.stringify({ ok: true, seq: ++seq, tasks }) + '\n\n'));
+      await new Promise(setImmediate);
+    },
+    reduced(matches) { media.matches = matches; fire(media, 'change'); },
+    advance(ms) {
+      const end = now + ms;
+      while (now < end) {
+        const nextFrame = Math.min(end, now + 16);
+        while (true) {
+          const next = [...timers].sort((a, b) => a[1].due - b[1].due)[0];
+          if (!next || next[1].due > nextFrame) break;
+          const [id, timer] = next;
+          now = timer.due;
+          timers.delete(id);
+          timer.callback();
+        }
+        now = nextFrame;
+        for (const [id, callback] of [...frames]) {
+          if (frames.delete(id)) callback(now);
+        }
+      }
+    }
+  };
+}
+
+const ghostTask = (id, state, title = state, updatedAtMs = 100) => ({ conversationId: id, state, title, updatedAtMs });
+const ghostButton = (overlay, id) => overlay.querySelector('[data-cid="' + id + '"]');
+const ghostX = (trigger) => Number.parseFloat(trigger.parentElement.style.get('--ghost-x'));
+const ghostEye = (trigger, key) => trigger.parentElement.style.get('--ghost-' + key);
+const ghostEmote = (trigger) => trigger.querySelector('.antipet-ghost-emote');
+
+test('live reconciliation preserves sprites, position, focus, and overflow across reordered snapshots', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', maxGhosts: 2 });
+  const overlay = browser.overlay();
+  const idle = overlay.querySelector('.antipet-ghost-placeholder');
+  const one = ghostTask('aaaaaaaa', 'running');
+  const two = ghostTask('bbbbbbbb', 'ready');
+  const extra = ghostTask('cccccccc', 'background');
+  await browser.snapshot([one, two, extra]);
+  const trigger = ghostButton(overlay, one.conversationId);
+  const art = trigger.querySelector('svg');
+  const overflow = overlay.querySelector('.antipet-ghost-overflow-btn');
+  assert.equal(overlay.dataset.overflow, '1');
+  assert.equal(overflow.parentElement, overlay);
+  assert.equal(idle.dataset.phase, 'exit');
+  assert.equal(trigger.parentElement.dataset.phase, 'enter');
+  browser.advance(400);
+  browser.fire(trigger.parentElement, 'animationend', { animationName: 'antipet-ghost-enter' });
+  assert.equal(trigger.parentElement.dataset.phase, undefined);
+  assert.equal(idle.isConnected, false);
+  trigger.focus();
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  const oldX = ghostX(trigger);
+  await browser.snapshot([two, { ...one, state: 'needs_input', title: 'Updated' }, extra,
+    ghostTask('dddddddd', 'error')]);
+  assert.equal(ghostButton(overlay, one.conversationId), trigger);
+  assert.equal(trigger.querySelector('svg'), art);
+  assert.equal(trigger.dataset.state, 'needs_input');
+  assert.equal(trigger.querySelector('.antipet-ghost-badge').textContent, '?');
+  assert.equal(browser.document.activeElement, trigger);
+  assert.equal(ghostX(trigger), oldX);
+  assert.equal(card.querySelector('.antipet-ghost-title').textContent, 'Updated');
+  assert.equal(overlay.querySelector('.antipet-ghost-overflow-btn'), overflow);
+  assert.equal(overflow.textContent, '+2');
+  browser.advance(2500);
+  for (const ghost of overlay.querySelectorAll('.antipet-ghost-btn')) assert.ok(ghostX(ghost) <= 400 - 11);
+});
+
+test('an open overflow card keeps focus on the same conversation across updates', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', maxGhosts: 1 });
+  const { document } = browser;
+  const visible = ghostTask('aaaaaaaa', 'running');
+  const one = ghostTask('bbbbbbbb', 'ready', 'First');
+  const two = ghostTask('cccccccc', 'background', 'Second');
+  const three = ghostTask('dddddddd', 'error', 'Third');
+  await browser.snapshot([visible, one, two, three]);
+  browser.overlay().querySelector('.antipet-ghost-overflow-btn').click();
+  const card = document.querySelector('.antipet-ghost-popover');
+  card.querySelectorAll('.antipet-ghost-overflow-item')[1].focus();
+
+  await browser.snapshot([visible, three, one, { ...two, title: 'Updated' }]);
+  assert.equal(document.activeElement, card.querySelectorAll('.antipet-ghost-overflow-item')[2]);
+  assert.equal(document.activeElement.dataset.cid, two.conversationId);
+  assert.match(document.activeElement.textContent, /^Updated/);
+
+  await browser.snapshot([two, visible, three, one]);
+  assert.equal(document.activeElement, card.querySelector('button'));
+  assert.equal(document.activeElement.dataset.cid, visible.conversationId);
+});
+
+test('natural exits disable the trigger immediately, can be reversed, and remove it after the fade', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const overlay = browser.overlay();
+  const task = ghostTask('aaaaaaaa', 'running');
+  await browser.snapshot([task]);
+  const trigger = ghostButton(overlay, task.conversationId);
+  const lane = trigger.parentElement;
+  browser.advance(500);
+  await browser.snapshot([]);
+  assert.equal(lane.dataset.phase, 'exit');
+  assert.equal(lane.getAttribute('aria-hidden'), 'true');
+  assert.equal(trigger.disabled, true);
+  browser.advance(339);
+  assert.equal(ghostButton(overlay, task.conversationId), trigger);
+  await browser.snapshot([task]);
+  assert.equal(trigger.disabled, false);
+  assert.equal(lane.getAttribute('aria-hidden'), null);
+  assert.equal(lane.dataset.phase, undefined);
+  browser.advance(20);
+  assert.equal(lane.isConnected, true);
+  await browser.snapshot([]);
+  browser.advance(340);
+  assert.equal(overlay.children.length, 0);
+  assert.equal(browser.frames.size, 0);
+});
+
+test('popover dismiss fades the card and hops even when SSE removal precedes the POST response', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const task = ghostTask('aaaaaaaa', 'error');
+  await browser.snapshot([task]);
+  browser.advance(400);
+  const trigger = ghostButton(browser.overlay(), task.conversationId);
+  browser.fire(trigger, 'mouseenter');
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  assert.equal(card.hidden, false);
+  assert.equal(card.dataset.phase, 'open');
+  let resolve;
+  browser.setDismiss(() => new Promise((done) => { resolve = done; }));
+  card.querySelector('.antipet-ghost-dismiss').click();
+  assert.equal(card.dataset.phase, 'exit');
+  assert.equal(card.inert, true);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(browser.dismissals, [{ conversationId: task.conversationId, expectedState: 'error', expectedUpdatedAtMs: 100 }]);
+  await browser.snapshot([]);
+  assert.equal(trigger.parentElement.dataset.phase, 'hop');
+  assert.equal(ghostEmote(trigger).dataset.kind, 'sparkle');
+  assert.equal(trigger.disabled, true);
+  resolve({ ok: true, json: async () => ({ dismissed: true }) });
+  browser.advance(179);
+  assert.equal(card.hidden, false);
+  browser.advance(1);
+  assert.equal(card.hidden, true);
+  browser.advance(239);
+  assert.equal(trigger.isConnected, true);
+  browser.advance(1);
+  assert.equal(trigger.isConnected, false);
+});
+
+test('a pending dismissal uses a normal exit when the ghost moves into overflow', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', maxGhosts: 1 });
+  const overlay = browser.overlay();
+  const task = ghostTask('aaaaaaaa', 'error');
+  await browser.snapshot([task]);
+  const trigger = ghostButton(overlay, task.conversationId);
+  let resolve;
+  browser.setDismiss(() => new Promise((done) => { resolve = done; }));
+  browser.fire(trigger, 'mouseenter');
+  browser.document.querySelector('.antipet-ghost-dismiss').click();
+  assert.equal(browser.dismissals.length, 1);
+
+  await browser.snapshot([ghostTask('bbbbbbbb', 'needs_input'), task]);
+  assert.equal(trigger.parentElement.dataset.phase, 'exit');
+  assert.equal(ghostEmote(trigger), null);
+  resolve({ ok: true, json: async () => ({ dismissed: false }) });
+  browser.advance(340);
+  assert.equal(trigger.isConnected, false);
+  overlay.querySelector('.antipet-ghost-overflow-btn').click();
+  assert.equal(browser.document.querySelector('.antipet-ghost-overflow-item').dataset.cid, task.conversationId);
+});
+
+test('ready click navigates synchronously and hops only after confirmed arrival and versioned dismissal', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const task = ghostTask('aaaaaaaa', 'ready');
+  await browser.snapshot([task]);
+  const trigger = ghostButton(browser.overlay(), task.conversationId);
+  const nav = [];
+  browser.window.__ag_navigate_to_conversation = (id) => nav.push(id);
+  trigger.click();
+  assert.deepEqual(nav, [task.conversationId]);
+  browser.advance(80);
+  assert.equal(browser.dismissals.length, 0);
+  assert.notEqual(trigger.parentElement.dataset.phase, 'hop');
+  browser.window.location.pathname = '/c/' + task.conversationId;
+  browser.advance(40);
+  await new Promise(setImmediate);
+  assert.equal(browser.dismissals.length, 1);
+  assert.equal(trigger.parentElement.dataset.phase, 'hop');
+  assert.ok(ghostEmote(trigger));
+  await browser.snapshot([{ ...task, updatedAtMs: 101, state: 'error' }]);
+  assert.equal(ghostButton(browser.overlay(), task.conversationId), trigger);
+  assert.equal(trigger.disabled, false);
+  assert.equal(trigger.dataset.state, 'error');
+  browser.advance(450);
+  assert.equal(trigger.isConnected, true);
+  browser.setDismiss(async () => ({ ok: true, json: async () => ({ dismissed: false }) }));
+  browser.fire(trigger, 'mouseenter');
+  browser.document.querySelector('.antipet-ghost-dismiss').click();
+  await new Promise(setImmediate);
+  assert.equal(trigger.isConnected, true);
+  assert.equal(trigger.parentElement.dataset.phase, undefined);
+});
+
+test('running cruises while alerts converge into separate center targets', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const overlay = browser.overlay();
+  const task = ghostTask('aaaaaaaa', 'running');
+  await browser.snapshot([task]);
+  const running = ghostButton(overlay, task.conversationId);
+  browser.advance(16);
+  const start = ghostX(running);
+  browser.advance(1100);
+  assert.ok(Math.abs(ghostX(running) - start) > 30);
+  browser.advance(1800);
+  assert.ok(ghostX(running) < 440 * 0.32);
+  const alerts = [task, ghostTask('bbbbbbbb', 'error'), ghostTask('cccccccc', 'needs_input')];
+  await browser.snapshot([{ ...task, state: 'needs_input' }, ...alerts.slice(1)]);
+  browser.advance(6300);
+  const positions = alerts.map(({ conversationId }) => ghostX(ghostButton(overlay, conversationId))).sort((a, b) => a - b);
+  for (const [i, x] of positions.entries()) {
+    assert.ok(x >= 440 * 0.32 && x <= 440 * 0.68, String(positions));
+    if (i) assert.ok(x - positions[i - 1] >= 22, String(positions));
+  }
+});
+
+test('a narrow track widens the alert band and keeps sprites as large as the track allows', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', maxGhosts: 5 });
+  const overlay = browser.overlay();
+  const tasks = ['needs_input', 'running', 'background', 'ready', 'error', 'running']
+    .map((state, index) => ghostTask('aaaaaaaa-' + index, state));
+  await browser.snapshot(tasks);
+  for (const [composerWidth, trackWidth, spriteSize] of [[240, 200, 22], [150, 110, 17.6]]) {
+    overlay.bounds = { left: 100, top: 95, bottom: 127, height: 32, width: composerWidth };
+    browser.advance(400);
+    assert.equal(Number.parseFloat(overlay.style.get('--ghost-width')), spriteSize);
+    for (let i = 0; i < 30; i++) {
+      browser.advance(100);
+      const positions = tasks.slice(0, 5).map((task) => ghostX(ghostButton(overlay, task.conversationId)));
+      const ordered = [...positions].sort((a, b) => a - b);
+      assert.ok(ordered.every((x, index) => index === 0 || x - ordered[index - 1] >= spriteSize), String(positions));
+      assert.ok(ordered[0] >= spriteSize / 2 && ordered.at(-1) <= trackWidth - spriteSize / 2, String(positions));
+      if (i > 12) {
+        assert.ok(positions[0] < trackWidth * 0.32 && positions[4] > trackWidth * 0.68, String(positions));
+        assert.ok(Math.abs((positions[0] + positions[4]) / 2 - trackWidth / 2) <= 10, String(positions));
+      }
+    }
+  }
+});
+
+test('pointer approach brakes roaming, tracks gaze, and keeps the open card attached', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const task = ghostTask('aaaaaaaa', 'running');
+  await browser.snapshot([task]);
+  const trigger = ghostButton(browser.overlay(), task.conversationId);
+  browser.advance(640);
+  let x = ghostX(trigger);
+  browser.fire(browser.document, 'pointermove', { clientX: 100 + x - 28, clientY: 117 });
+  browser.advance(160);
+  assert.ok(Math.abs(ghostX(trigger) - x) < 6);
+  assert.equal(ghostEye(trigger, 'look-x'), '-1');
+  assert.equal(ghostEye(trigger, 'look-y'), '1');
+  x = ghostX(trigger);
+  browser.fire(browser.document, 'pointermove', { clientX: 100 + x + 7, clientY: 111 });
+  browser.fire(trigger, 'mouseenter');
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  browser.advance(440);
+  assert.ok(Math.abs(ghostX(trigger) - x) < 4);
+  assert.equal(trigger.parentElement.dataset.hovered, '1');
+  assert.equal(ghostEye(trigger, 'look-x'), '1');
+  assert.equal(card.style.left, 100 + ghostX(trigger) - 70 + 'px');
+  browser.fire(trigger, 'mouseleave');
+  browser.fire(browser.window, 'blur');
+  browser.advance(140);
+  assert.equal(card.dataset.phase, 'exit');
+  browser.advance(600);
+  assert.equal(card.hidden, true);
+  assert.ok(Math.abs(ghostX(trigger) - x) > 12);
+});
+
+test('animation frames measure the popover only when its ghost anchor changes rendered x', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', maxGhosts: 1 });
+  const overlay = browser.overlay();
+  const task = ghostTask('aaaaaaaa', 'running');
+  await browser.snapshot([task, ghostTask('bbbbbbbb', 'background')]);
+  const trigger = ghostButton(overlay, task.conversationId);
+  overlay.querySelector('.antipet-ghost-overflow-btn').click();
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  const measure = t.mock.method(card, 'getBoundingClientRect').mock;
+  browser.advance(16);
+  const start = ghostX(trigger);
+  browser.advance(624);
+  assert.notEqual(ghostX(trigger), start);
+  assert.equal(measure.callCount(), 0);
+
+  browser.fire(trigger, 'mouseenter');
+  measure.resetCalls();
+  const movingX = ghostX(trigger);
+  browser.advance(16);
+  assert.notEqual(ghostX(trigger), movingX);
+  assert.equal(measure.callCount(), 1);
+
+  browser.advance(2000);
+  measure.resetCalls();
+  const brakedX = ghostX(trigger);
+  browser.advance(160);
+  assert.equal(ghostX(trigger), brakedX);
+  assert.equal(measure.callCount(), 0);
+});
+
+test('approaching ghosts keep their spacing and pause to exchange pixel emotes', async (t) => {
+  const browser = animatedBrowser(t, { count: 2 });
+  const overlay = browser.overlay();
+  const [a, b] = overlay.querySelectorAll('.antipet-ghost-btn');
+  for (let i = 0; i < 250 && !ghostEmote(a); i++) {
+    browser.advance(16);
+    assert.ok(ghostX(b) - ghostX(a) >= 27.49);
+  }
+  assert.equal(ghostEmote(a)?.tagName, 'span');
+  assert.equal(ghostEmote(b)?.tagName, 'span');
+  const contact = [ghostX(a), ghostX(b)];
+  browser.advance(160);
+  assert.deepEqual([ghostX(a), ghostX(b)], contact);
+  assert.equal(ghostEye(a, 'look-x'), '1');
+  assert.equal(ghostEye(b, 'look-x'), '-1');
+  assert.equal(overlay.querySelectorAll('svg').length, 2);
+  browser.advance(1000);
+  assert.equal(ghostEmote(a), null);
+  assert.equal(ghostEmote(b), null);
+  assert.ok(ghostX(b) - ghostX(a) > contact[1] - contact[0]);
+  browser.advance(3500);
+  assert.equal(ghostEmote(a), null);
+});
+
+test('active cruises about 1.6 times as fast and ambient eyes blink and return to sleepy', (t) => {
+  const calm = animatedBrowser(t, { count: 1 });
+  const active = animatedBrowser(t, { count: 1, motion: 'active' });
+  const a = calm.overlay().querySelector('.antipet-ghost-btn');
+  const b = active.overlay().querySelector('.antipet-ghost-btn');
+  for (const browser of [calm, active]) browser.advance(16);
+  const start = ghostX(a);
+  for (const browser of [calm, active]) browser.advance(1100);
+  const ratio = Math.abs((ghostX(b) - start) / (ghostX(a) - start));
+  assert.ok(ratio > 1.5 && ratio < 1.7);
+  assert.equal(ghostEye(a, 'eye-scale-y'), '0.55');
+  calm.advance(3814);
+  assert.equal(ghostEye(a, 'eye-scale-y'), '0.1');
+  calm.advance(130);
+  assert.equal(ghostEye(a, 'eye-scale-y'), '0.55');
+});
+
+test('typing glances down per composer and resets two seconds after the last input', (t) => {
+  const browser = animatedBrowser(t, { count: 1, motion: 'active' });
+  const split = browser.composer();
+  browser.observers[0].callback();
+  browser.advance(250);
+  const editor = browser.document.createElement('textarea');
+  browser.first.append(editor);
+  const overlay = browser.overlay();
+  const trigger = overlay.querySelector('.antipet-ghost-btn');
+  assert.equal(browser.fire(editor, 'keydown', { key: 'a', metaKey: true }, true).defaultPrevented, false);
+  assert.equal(overlay.dataset.typing, undefined);
+  assert.equal(browser.fire(editor, 'keydown', { key: 'a' }, true).defaultPrevented, false);
+  assert.equal(overlay.dataset.typing, '1');
+  assert.equal(overlay.dataset.typingPulse, '1');
+  assert.equal(ghostEye(trigger, 'look-y'), '1');
+  assert.equal(browser.overlay(split).dataset.typing, undefined);
+  browser.advance(1500);
+  browser.fire(editor, 'input', {}, true);
+  assert.equal(overlay.dataset.typingPulse, '2');
+  browser.advance(1999);
+  assert.equal(overlay.dataset.typing, '1');
+  assert.equal(ghostEye(trigger, 'look-y'), '1');
+  browser.advance(1);
+  assert.equal(overlay.dataset.typing, undefined);
+  assert.equal(ghostEye(trigger, 'look-y'), '0');
+});
+
+test('task context menus poke while task left click jumps and idle or ambient clicks poke', async (t) => {
+  const live = animatedBrowser(t, { mode: 'live', hideWhenIdle: false });
+  const idleLane = live.overlay().querySelector('.antipet-ghost-placeholder');
+  const idle = idleLane.querySelector('.antipet-ghost-btn');
+  idle.click();
+  assert.equal(idleLane.dataset.poke, '1');
+  assert.ok(ghostEmote(idle));
+  assert.equal(live.fire(idle, 'contextmenu').defaultPrevented, true);
+  assert.equal(idleLane.dataset.poke, '2');
+  await live.snapshot([]);
+  assert.equal(live.overlay().querySelector('.antipet-ghost-placeholder'), idleLane);
+  assert.equal(idle.querySelector('.antipet-ghost-offline-dot'), null);
+  live.advance(650);
+  assert.equal(idleLane.dataset.poke, undefined);
+  assert.equal(ghostEmote(idle), null);
+  const task = ghostTask('aaaaaaaa', 'running');
+  await live.snapshot([task]);
+  const trigger = ghostButton(live.overlay(), task.conversationId);
+  const nav = [];
+  live.window.__ag_navigate_to_conversation = (id) => nav.push(id);
+  assert.equal(live.fire(trigger, 'contextmenu').defaultPrevented, true);
+  assert.ok(ghostEmote(trigger));
+  assert.deepEqual(nav, []);
+  trigger.click();
+  assert.deepEqual(nav, [task.conversationId]);
+  const ambient = animatedBrowser(t, { count: 1 });
+  const top = ambient.overlay().querySelector('.antipet-ghost-btn');
+  top.click();
+  assert.ok(ghostEmote(top));
+  assert.equal(ambient.fire(top, 'contextmenu').defaultPrevented, true);
+  assert.equal(top.parentElement.dataset.poke, '2');
+  const inside = animatedBrowser(t, { count: 1, placement: 'inside' });
+  assert.equal(inside.overlay().querySelector('button'), null);
+  const sprite = inside.overlay().querySelector('svg');
+  assert.equal(inside.fire(sprite, 'contextmenu', {}, true).defaultPrevented, false);
+  assert.equal(inside.overlay().querySelector('.antipet-ghost-emote'), null);
+});
+
+test('one RAF serves all overlays and pauses for hidden, reduced, and still motion', (t) => {
+  const browser = animatedBrowser(t);
+  const split = browser.composer();
+  browser.observers[0].callback();
+  browser.advance(250);
+  assert.equal(browser.frames.size, 1);
+  assert.equal(browser.overlay().dataset.roaming, '1');
+  assert.equal(browser.overlay(split).dataset.roaming, '1');
+  browser.reduced(true);
+  assert.equal(browser.frames.size, 0);
+  assert.equal(browser.overlay().dataset.roaming, undefined);
+  assert.deepEqual(browser.overlay().children.map((el) => el.style.get('--ghost-slot')), ['0.25', '0.5', '0.75']);
+  browser.reduced(false);
+  assert.equal(browser.frames.size, 1);
+  browser.document.hidden = true;
+  browser.fire(browser.document, 'visibilitychange');
+  assert.equal(browser.frames.size, 0);
+  browser.document.hidden = false;
+  browser.fire(browser.document, 'visibilitychange');
+  assert.equal(browser.frames.size, 1);
+  const still = animatedBrowser(t, { motion: 'still' });
+  assert.equal(still.frames.size, 0);
+  assert.equal(still.overlay().children[0].dataset.phase, undefined);
+  assert.equal(still.overlay().children[0].style.get('--ghost-slot'), '0.25');
+});
+
+test('unmount and cleanup release every listener, animation frame, timer, and live request', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live' });
+  const split = browser.composer();
+  const ready = ghostTask('aaaaaaaa', 'ready');
+  const error = ghostTask('bbbbbbbb', 'error');
+  await browser.snapshot([ready, error]);
+  browser.advance(400);
+  const overlay = browser.overlay();
+  const readyTrigger = ghostButton(overlay, ready.conversationId);
+  const errorTrigger = ghostButton(overlay, error.conversationId);
+  browser.fire(split, 'input');
+  const splitOverlay = browser.overlay(split);
+  split.remove();
+  browser.observers[0].callback();
+  browser.advance(250);
+  assert.equal(splitOverlay.parentElement, null);
+  assert.equal(browser.listeners.has(split), false);
+  browser.fire(browser.first, 'input');
+  browser.fire(readyTrigger, 'contextmenu');
+  browser.window.__ag_navigate_to_conversation = () => {};
+  readyTrigger.click();
+  browser.fire(errorTrigger, 'mouseenter');
+  const card = browser.document.querySelector('.antipet-ghost-popover');
+  browser.fire(errorTrigger, 'mouseleave');
+  const stream = browser.streams[0];
+  stream.controller.error(new Error('offline'));
+  await new Promise(setImmediate);
+  assert.equal(card.dataset.phase, 'exit');
+  assert.equal(readyTrigger.parentElement.dataset.phase, 'exit');
+  for (const delay of [40, 180, 250, 340, 650, 1500, 2000]) {
+    assert.ok([...browser.timers.values()].some((timer) => timer.delay === delay), 'timer: ' + delay);
+  }
+  assert.equal(browser.frames.size, 1);
+  browser.cleanup();
+  assert.equal(stream.signal.aborted, true);
+  assert.equal(browser.observers[0].connected, false);
+  assert.equal(browser.frames.size, 0);
+  assert.equal(browser.timers.size, 0);
+  assert.equal(browser.listeners.size, 0);
+  assert.equal(browser.overlay(), null);
+  assert.equal(browser.document.querySelector('.antipet-ghost-popover'), null);
+  browser.advance(10000);
+  assert.equal(browser.streams.length, 1);
+});
