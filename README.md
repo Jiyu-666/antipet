@@ -41,7 +41,7 @@ Antipet uses a **Shared Core + Dual Parallel Frontends** architecture. Both fron
 
 <div align="center">
   <img src="assets/composer-ghosts-preview.png" width="92%" alt="Antipet Live Interactive Composer Ghosts Preview" />
-  <p><em>Live 1-to-1 pixel ghosts perched along the Antigravity composer bar — state-colored micro-animations, hover context-advisor cards, +N overflow, BTW support, and one-click conversation jump.</em></p>
+  <p><em>Free-roaming 1-to-1 pixel ghosts perched along the Antigravity composer bar — state-based personalities, smooth fade-in/fade-out &amp; hop-dissolve exits, theme-adaptive status glow, pastel aurora idle cycling, hover braking &amp; gaze tracking, encounter pixel emotes, typing peek, right-click poke, and one-click conversation jump.</em></p>
 </div>
 
 ---
@@ -54,16 +54,16 @@ Antipet ships with two built-in pixel companions (`builtin:pixel-ghost` and `bui
   <img src="assets/skins-states.png" width="92%" alt="Antipet Built-in Skins and Live States" />
 </div>
 
-In **Live Composer Ghosts** mode, every active conversation maps 1-to-1 to a pixel ghost floating along the Antigravity composer bar (with `+N` overflow when active chats exceed your cap):
+In **Live Composer Ghosts** mode, every active conversation maps 1-to-1 to a persistent pixel ghost roaming freely along the Antigravity composer bar (with a stationary `+N` overflow button pinned on the right when active chats exceed your cap):
 
 | State / 状态 | Badge | Visual Cue / 外观与动画 | Behavior / 交互表现 |
 | :--- | :---: | :--- | :--- |
-| **Needs Input** (`待确认`) | `?` | Warm amber body + attention wobble | Hover to view question/advisor card; click to jump directly to the waiting chat. |
-| **Error** (`报错`) | `×` | Coral red body + subtle alert pulse | Surfaces failed runs immediately above the composer. |
-| **Ready** (`已完成`) | `✓` | Mint green body + celebratory hop | Click to jump; alert clears automatically once navigation is confirmed (synced with DeskPet). |
-| **Running** (`运行中`) | — | Ice-blue tint + cyan eyes & rising spark | Shows live active work and token-tier pill on hover. |
-| **Background** (`后台`) | `☾` | Soft lavender + slow gentle float | Tracks background tasks cleanly without visual clutter. |
-| **Idle** (`待机`) | `Zz` | Soft violet resting ghost | Shows connected idle status (or hides automatically with `--hide-when-idle true`). |
+| **Needs Input** (`待确认`) | `?` | Warm amber body + stronger glow + waving hop | Actively drifts toward the center band (spread apart cleanly); hover brakes it to show the advisor card; left-click jumps instantly, right-click pokes. |
+| **Error** (`报错`) | `×` | Coral red body + alert glow + waving hop | Drifts toward the center band so failed runs stand out immediately above the composer. |
+| **Ready** (`已完成`) | `✓` | Mint green body + gentle glow + cheerful stroll | Click to jump; once navigation is confirmed, plays a playful hop-and-sparkle dissolve (synced with DeskPet). |
+| **Running** (`运行中`) | — | Ice-blue tint + bright cyan eyes & rising spark | Cruises briskly across the track; shows live active work and token-tier pill on hover. |
+| **Background** (`后台`) | `☾` | Soft lavender + dreamy glow + sleepy half-closed eyes | Drifts slowly with long rests so background tasks stay calm and unobtrusive. |
+| **Idle** (`待机`) | `Zz` | Pastel aurora color-cycling resting ghost + sleepy eyes | Drifts lazily when connected with no active alerts (left or right click to poke; hides with `--hide-when-idle true`). |
 
 ---
 
@@ -107,11 +107,19 @@ flowchart LR
 - **Zero intrusion**: Silent by default (optional quiet macOS banner toggle), across-space float control (`Topmost` / `Floating` / `Normal`), auto-hide during other fullscreen apps, and never steals keyboard focus.
 
 ### 2. Live Interactive Composer Ghosts / 实时互动输入框对话幽灵
-- **Two sub-modes (`live` & `ambient`)**:
-  - **`live` (Interactive Task Sync)**: Renders 1 pixel ghost per visible conversation (plus a `+N` overflow button), complete with state-driven colors/micro-animations, hover/focus portal cards showing task title, status pill, token tier, and zero-token advisor tips, one-click navigation (supporting split panes and `/btw` side threads), and arrival-confirmed auto-dismiss for finished alerts.
-  - **`ambient` (Pure Decorative)**: Zero-daemon, zero-network fallback displaying 1–5 click-through pixel ghosts that drift gently along the composer edge and light up subtly while Antigravity is generating.
-- **Low-overhead GPU-friendly rendering**: Uses pure CSS compositor transforms (`translate3d` / `rotate` / `scale`, zero `filter: drop-shadow` on animated SVGs), auto-pauses when the window is hidden or `prefers-reduced-motion` is active, and shares one single authenticated SSE connection per workbench document.
-- **Safe fenced install & rollback**: Managed idempotently via `node scripts/pet-ctl.mjs ghosts on|off|status|config`, preserving all other custom CSS/JS rules byte-for-byte with atomic writes and automatic rollback on failure.
+- **Unified roaming engine across `live` & `ambient` modes**:
+  - **`live` (Interactive Task Sync)**: Reconciles persistent 1-to-1 conversation ghosts in place (plus a fixed right-edge `+N` overflow button), with state-driven movement personalities, hover/focus fading portal cards showing task title, status pill, token tier, and zero-token advisor tips, instant zero-delay left-click navigation (supporting split panes and `/btw` side threads), and arrival-confirmed auto-dismiss for finished alerts.
+  - **`ambient` (Pure Decorative)**: Zero-daemon, zero-network fallback displaying 1–5 pastel aurora-cycling pixel ghosts sharing the same roaming, encounter, micro-expression, and top-edge poke engine (click-through when placed `inside`).
+- **Smooth transitions & living color palette**:
+  - Natural fade-in/fade-out with subtle float for ghost lifecycle and popover cards, plus a playful upward hop-and-sparkle dissolve when manually dismissing an alert or clearing a `ready` ghost.
+  - Smooth color morphing across state transitions, gentle same-hue breathing with light/dark theme-adaptive soft glow, and continuous pastel aurora color drift for idle and ambient ghosts.
+- **Five layers of micro-interaction**:
+  - **Pointer braking & gaze**: Approaching or hovering smoothly brakes a ghost to a stop, lifts/blushes it softly, and turns its eyes toward the cursor.
+  - **Ghost-to-ghost encounters**: Roaming ghosts keep clean spacing, briefly pause face-to-face when meeting, and exchange crisp CSS pixel-art hearts or sparkles before drifting apart.
+  - **16×16 grid micro-expressions**: Natural random blinking, direction-following gaze, sleepy half-closed eyes in `idle`/`background`, and bright cyan eyes in `running`.
+  - **Composer typing peek**: Gently glances downward and nods softly while you type (restrained in `calm`, perkier in `active`), returning to idle roaming 2 seconds after you stop.
+  - **Poke Easter egg**: Right-click any live task ghost (keeping left-click jump zero-delay) or left/right-click idle and top-edge ambient ghosts for a playful bounce, shimmer burst, and pixel emote.
+- **Efficient motion & safe fenced install**: Drives all mounted overlays from one shared `requestAnimationFrame` loop and one authenticated SSE stream per document, auto-pausing when the window is hidden, `motion` is `still`, or `prefers-reduced-motion` is enabled. Installed idempotently via `node scripts/pet-ctl.mjs ghosts on|off|status|config`, preserving all other custom CSS/JS rules byte-for-byte with atomic writes and rollback.
 
 ### 3. Zero-Token Context & Model-Tier Advisor / 零 Token 上下文与档位顾问 (`advise_context.py`)
 - **Zero prompt pollution**: Emits user-facing markdown via `systemMessage: ""` + `metadata.user_markdown`, adding **0 tokens** to model context and preserving prompt cache.
