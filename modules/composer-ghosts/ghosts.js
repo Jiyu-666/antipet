@@ -66,6 +66,13 @@
     overlay.style.setProperty('--ghost-opacity', String(opacity));
 
     const track = { overlay, ghosts: new Map(), pairs: new Map(), listeners: [], extra: [] };
+    if (typeof ResizeObserver === 'function') {
+      track.resizeObserver = new ResizeObserver(() => {
+        track.bounds = undefined;
+        track.resized = true;
+      });
+      track.resizeObserver.observe(overlay);
+    }
     listen(track.listeners, composer, 'input', () => typing(track));
     listen(track.listeners, composer, 'keydown', (event) => {
       if (!overlay.contains(event.target) && !event.ctrlKey && !event.metaKey && !event.altKey
@@ -88,7 +95,12 @@
   const random = (min, max) => min + Math.random() * (max - min);
   const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
   const overflowSpace = 40; // 30px button + 10px gutter, mirrored by the static layout.
+  const auroraColors = ['#e3d7ff', '#f9d5e5', '#c3f1dc', '#c9e6ff', '#ffebc4'];
+  const roamStepMs = motion === 'active' ? 100 : 140;
+  const glideMs = roamStepMs + 20;
+  const restStepMs = 900;
   let raf;
+  let frameTimer;
   let lastFrame;
   let pointer;
   let timer;
@@ -158,11 +170,13 @@
     const reaction = node('div', 'antipet-ghost-reaction');
     const bob = node('div', 'antipet-ghost-bob');
     const art = sprite.cloneNode(true);
-    bob.append(art, node('span', 'antipet-ghost-spark'));
+    const spark = node('span', 'antipet-ghost-spark');
+    bob.append(art, spark);
     reaction.append(bob);
     trigger.append(reaction);
     lane.append(trigger);
-    const ghost = { key, lane, trigger, state, listeners: [], speed: 0, brake: 1, gaze: {} };
+    const phaseMs = random(0, 18000);
+    const ghost = { key, lane, trigger, reaction, spark, phaseMs, state, listeners: [], speed: 0, brake: 1, gaze: {} };
     lane.dataset.state = trigger.dataset.state = state;
     if (animate()) {
       lane.dataset.phase = 'enter';
@@ -172,7 +186,7 @@
         }
       });
     }
-    lane.style.setProperty('--ghost-delay', -random(0, 18).toFixed(2) + 's');
+    lane.style.setProperty('--ghost-delay', -(phaseMs / 1000).toFixed(2) + 's');
     track.ghosts.set(key, ghost);
     track.overlay.append(lane);
     if (task) {
@@ -229,6 +243,7 @@
     }
     clearTimeout(track.typingTimer);
     for (const ghost of track.ghosts.values()) eyes(ghost, 0, 1);
+    wakeFrames();
     track.typingTimer = setTimeout(() => {
       delete track.overlay.dataset.typing;
       delete track.overlay.dataset.typingPulse;
@@ -293,10 +308,23 @@
     updateFrames();
   }
 
-  function trackBounds(track) {
+  function trackBounds(track, time) {
+    if (track.bounds && time !== undefined && time - track.boundsAt < 350) return track.bounds;
     const box = track.overlay.getBoundingClientRect?.();
-    if (!box?.width) return;
-    return { box, width: Math.max(1, box.width - (track.overflow ? overflowSpace : 0)) };
+    if (!box?.width) {
+      track.bounds = undefined;
+      return;
+    }
+    track.bounds = { box, width: Math.max(1, box.width - (track.overflow ? overflowSpace : 0)) };
+    track.boundsAt = time ?? now();
+    return track.bounds;
+  }
+
+  function invalidateBounds() {
+    for (const track of mounted.values()) {
+      track.bounds = undefined;
+      track.resized = true;
+    }
   }
 
   // Keep the 1D track in order when ghosts meet. At the edges or near the pointer,
@@ -385,7 +413,14 @@
       }
     }
     const typingNow = track.overlay.dataset.typing === '1';
+    const workingNow = track.overlay.dataset.state === 'working';
     const centerY = placement === 'inside' ? box.top + box.height / 2 : box.bottom - 5 - spriteSize / 2;
+    const pointerNear = Boolean(pointer
+      && pointer.x >= box.left - 48 && pointer.x <= box.left + width + 48
+      && Math.abs(pointer.y - centerY) <= 56);
+    let interactive = pointerNear;
+    let moving = false;
+    let nextWake = restStepMs;
 
     for (const [index, ghost] of ghosts.entries()) {
       const personality = personalities[ghost.state];
@@ -422,10 +457,26 @@
       }
       const target = clamp(ghost.target ?? ghost.x, left, right);
       const speed = meeting ? 0 : clamp((target - ghost.x) * 2.4, -personality.speed * pace, personality.speed * pace);
-      ghost.speed += (speed * ghost.brake - ghost.speed) * Math.min(1, dt * (brake === 0 ? 20 : 6));
-      ghost.x = clamp(ghost.x + ghost.speed * dt, left, right);
-      const blink = time >= ghost.blinkAt;
+      const targetSpeed = speed * ghost.brake;
+      const prevSpeed = ghost.speed;
+      const physicsDt = brake < 0.99 || Math.abs(prevSpeed) < 0.35 ? Math.min(dt, 0.032) : dt;
+      const damp = 1 - Math.exp(-(brake === 0 ? 20 : 6) * physicsDt);
+      ghost.speed += (targetSpeed - ghost.speed) * damp;
+      if (Math.abs(targetSpeed) < 0.25 && Math.abs(ghost.speed) < 0.35) ghost.speed = 0;
+      ghost.x = clamp(ghost.x + 0.5 * (prevSpeed + ghost.speed) * physicsDt, left, right);
       if (time >= ghost.blinkAt + 120) ghost.blinkAt = time + random(3200, 6500);
+      const blink = time >= ghost.blinkAt && time < ghost.blinkAt + 120;
+      if (blink) nextWake = Math.min(nextWake, Math.max(16, ghost.blinkAt + 120 - time));
+      else nextWake = Math.min(nextWake, Math.max(16, ghost.blinkAt - time));
+      if (ghost.restUntil > time) nextWake = Math.min(nextWake, Math.max(16, ghost.restUntil - time));
+      if (meeting) {
+        moving = true;
+        nextWake = Math.min(nextWake, Math.max(16, ghost.encounterUntil - time));
+      }
+      if (Math.abs(ghost.speed) > 0.35 || personality.alert) {
+        moving = true;
+        if (anchor === ghost.trigger) interactive = true;
+      }
       eyes(ghost, distance < 36 ? Math.sign(Math.trunc(dx / 3)) : meeting ? ghost.encounterLook
         : Math.abs(ghost.speed) > 2 ? Math.sign(ghost.speed) : 0,
       typingNow ? 1 : distance < 36 ? Math.sign(Math.trunc(dy / 5)) : 0, blink);
@@ -433,46 +484,175 @@
     separate(ghosts, gap, left, right);
     encounters(track, ghosts, gap, left, right, time);
     let anchorMoved = false;
-    for (const ghost of ghosts) {
-      if (!ghost.lane.dataset.positioned) ghost.lane.dataset.positioned = '1';
-      const x = ghost.x.toFixed(2) + 'px';
-      if (ghost.lastX !== x) {
-        ghost.lastX = x;
-        ghost.lane.style.setProperty('--ghost-x', x);
+    let newlyPositioned = false;
+    const resized = Boolean(track.resized);
+    track.resized = false;
+    const glideSec = glideMs / 1000;
+    for (const [index, ghost] of ghosts.entries()) {
+      const wasPositioned = ghost.lane.dataset.positioned === '1';
+      if (!wasPositioned) {
+        ghost.lane.dataset.positioned = '1';
+        newlyPositioned = true;
+      }
+      const isAlert = Boolean(personalities[ghost.state].alert);
+      const isAmbient = ghost.state === 'ambient' || ghost.key === 'placeholder';
+      const ghostMoving = Math.abs(ghost.speed) > 0.35 || isAlert;
+      const shouldGlide = !interactive && !resized && wasPositioned && ghostMoving && !(ghost.encounterUntil > time);
+      if (shouldGlide) {
+        if (!ghost.lane.dataset.gliding) ghost.lane.dataset.gliding = '1';
+      } else if (ghost.lane.dataset.gliding) {
+        delete ghost.lane.dataset.gliding;
+      }
+      const xCss = ghost.x.toFixed(2) + 'px';
+      if (ghost.lastX !== xCss) {
+        ghost.lastX = xCss;
+        ghost.lane.style.setProperty('--ghost-x', xCss);
         if (anchor === ghost.trigger) anchorMoved = true;
       }
+      // Forward-predict visual transform by glideMs so compositor-thread 60fps linear
+      // transitions track physics velocity 1:1 with zero lag or mouse-handoff pop.
+      let renderX = ghost.x;
+      if (shouldGlide && Math.abs(ghost.speed) > 0.35) {
+        let minX = left;
+        let maxX = right;
+        if (index > 0) {
+          const prev = ghosts[index - 1];
+          const spare = Math.max(0, ghost.x - prev.x - gap);
+          minX = Math.max(minX, ghost.x - (prev.speed > 0 ? spare / 2 : spare));
+        }
+        if (index < ghosts.length - 1) {
+          const next = ghosts[index + 1];
+          const spare = Math.max(0, next.x - ghost.x - gap);
+          maxX = Math.min(maxX, ghost.x + (next.speed < 0 ? spare / 2 : spare));
+        }
+        let targetX = ghost.x + ghost.speed * glideSec;
+        if (!isAlert && ghost.target !== undefined) {
+          targetX = ghost.speed > 0 ? Math.min(targetX, ghost.target) : Math.max(targetX, ghost.target);
+        }
+        renderX = clamp(targetX, minX, maxX);
+      }
+      // Unified bob, alert tilt, aurora palette, and spark (compositor-accelerated).
+      const renderTime = shouldGlide ? time + glideMs : time;
+      const basePeriod = ghost.state === 'running' ? 3800
+        : ghost.state === 'ready' ? 4100
+        : ghost.state === 'background' ? 6000 : 5200;
+      const period = motion === 'active' ? basePeriod * 0.75 : basePeriod;
+      const phase = ((renderTime + ghost.phaseMs) % period) / period;
+      let bobPx = 0;
+      let tiltDeg = 0;
+      if (isAlert) {
+        if (phase < 0.13) {
+          const k = phase / 0.13;
+          bobPx = -3 * k;
+          tiltDeg = -5 * k;
+        } else if (phase < 0.24) {
+          const k = (phase - 0.13) / 0.11;
+          bobPx = -3 + 2 * k;
+          tiltDeg = -5 + 9 * k;
+        } else if (phase < 0.36) {
+          const k = (phase - 0.24) / 0.12;
+          bobPx = -1 * (1 - k);
+          tiltDeg = 4 * (1 - k);
+        }
+      } else {
+        const amp = ghost.state === 'ready' || (workingNow && isAmbient) ? -3 : -2;
+        const rawBob = 0.5 * (1 - Math.cos(2 * Math.PI * phase)) * amp;
+        bobPx = interactive || shouldGlide ? rawBob : Math.round(rawBob);
+      }
+      const tx = (renderX - spriteSize / 2).toFixed(2);
+      const tf = Math.abs(tiltDeg) >= 0.05
+        ? `translate3d(${tx}px, ${bobPx.toFixed(2)}px, 0) rotate(${tiltDeg.toFixed(1)}deg)`
+        : `translate3d(${tx}px, ${bobPx.toFixed(2)}px, 0)`;
+      if (ghost.lastTf !== tf) {
+        ghost.lastTf = tf;
+        ghost.lane.style.transform = tf;
+      }
+      if (isAmbient) {
+        const auroraIdx = Math.floor(((time + ghost.phaseMs) % 28000) / 5600);
+        if (ghost.lastAurora !== auroraIdx) {
+          ghost.lastAurora = auroraIdx;
+          ghost.reaction.style.setProperty('--antipet-ghost-aurora', auroraColors[auroraIdx]);
+        }
+      }
+      const sparkOn = ghost.state === 'running' || (workingNow && isAmbient);
+      if (sparkOn) {
+        const sp = ((time + ghost.phaseMs) % 4800) / 4800;
+        const tri = sp < 0.5 ? sp * 2 : (1 - sp) * 2;
+        const step = Math.round(tri * 3);
+        if (ghost.lastSpark !== step) {
+          ghost.lastSpark = step;
+          ghost.spark.style.opacity = (0.25 + step * 0.18).toFixed(2);
+          ghost.spark.style.transform = step ? `translateY(${(-step * 0.67).toFixed(1)}px)` : 'none';
+        }
+      } else if (ghost.lastSpark !== -1) {
+        ghost.lastSpark = -1;
+        ghost.spark.style.opacity = '';
+        ghost.spark.style.transform = '';
+      }
     }
-    return anchorMoved;
+    return { anchorMoved, interactive, moving, newlyPositioned, nextWake };
   }
 
   function frame(timestamp) {
     raf = undefined;
     if (!animate() || window.__antipetComposerGhostsCleanup !== cleanup) return;
     const time = Number.isFinite(timestamp) ? timestamp : now();
-    const dt = lastFrame === undefined ? 1 / 60 : clamp((time - lastFrame) / 1000, 0, 0.04);
+    const dt = lastFrame === undefined ? 1 / 60 : clamp((time - lastFrame) / 1000, 0, 0.25);
     lastFrame = time;
     // Read geometry for all panes before writing positions to any of them.
     const tracks = [...mounted.values()].filter((track) => track.active?.length);
-    const bounds = tracks.map(trackBounds);
+    const bounds = tracks.map((track) => trackBounds(track, time));
     let anchorMoved = false;
+    let interactive = false;
+    let moving = false;
+    let newlyPositioned = false;
+    let nextWake = restStepMs;
     tracks.forEach((track, i) => {
-      if (bounds[i] && moveTrack(track, bounds[i], time, dt)) anchorMoved = true;
+      if (!bounds[i]) return;
+      const step = moveTrack(track, bounds[i], time, dt);
+      if (step.anchorMoved) anchorMoved = true;
+      if (step.interactive) interactive = true;
+      if (step.moving) moving = true;
+      if (step.newlyPositioned) newlyPositioned = true;
+      if (step.nextWake < nextWake) nextWake = step.nextWake;
     });
     if (anchorMoved) placeCard();
-    updateFrames();
+    const delay = interactive || (newlyPositioned && moving) ? 0
+      : moving ? Math.min(roamStepMs, nextWake) : Math.min(restStepMs, nextWake);
+    updateFrames(delay);
   }
 
   function stopFrames() {
     if (raf !== undefined) window.cancelAnimationFrame?.(raf);
-    raf = lastFrame = undefined;
+    if (frameTimer !== undefined) clearTimeout(frameTimer);
+    raf = frameTimer = lastFrame = undefined;
   }
 
-  function updateFrames() {
+  function updateFrames(delay = 0) {
     if (animate() && [...mounted.values()].some((track) => track.active?.length)) {
-      if (raf === undefined) raf = window.requestAnimationFrame(frame);
+      if (raf !== undefined || frameTimer !== undefined) return;
+      if (delay <= 16 || lastFrame === undefined) {
+        raf = window.requestAnimationFrame(frame);
+      } else {
+        frameTimer = setTimeout(() => {
+          frameTimer = undefined;
+          if (animate() && [...mounted.values()].some((track) => track.active?.length) && raf === undefined) {
+            frame(now());
+          }
+        }, Math.round(delay));
+      }
     } else {
       stopFrames();
     }
+  }
+
+  function wakeFrames() {
+    if (!animate() || raf !== undefined) return;
+    if (frameTimer !== undefined) {
+      clearTimeout(frameTimer);
+      frameTimer = undefined;
+    }
+    updateFrames(0);
   }
 
   function syncMotion() {
@@ -492,8 +672,13 @@
             ghost.x = ghost.target = ghost.blinkAt = undefined;
             ghost.speed = 0;
             ghost.brake = 1;
+            ghost.lastX = ghost.lastTf = ghost.lastSpark = undefined;
+            ghost.lane.style.transform = '';
+            ghost.spark.style.opacity = '';
+            ghost.spark.style.transform = '';
             delete ghost.lane.dataset.phase;
             delete ghost.lane.dataset.hovered;
+            delete ghost.lane.dataset.gliding;
             delete ghost.lane.dataset.positioned;
           }
         }
@@ -507,6 +692,7 @@
     if (anchor && track.overlay.contains(anchor)) closeCard(true);
     if (fadingAnchor && track.overlay.contains(fadingAnchor)) closeCard(true);
     clearTimeout(track.typingTimer);
+    track.resizeObserver?.disconnect();
     unlisten(track.listeners);
     unlisten(track.overflowListeners ?? []);
     for (const ghost of track.ghosts.values()) removeGhost(track, ghost);
@@ -531,8 +717,10 @@
       popover.inert = true;
       cardFadeTimer = setTimeout(hideCard, 180);
     }
+    const hadAnchor = Boolean(anchor);
     anchor?.setAttribute('aria-expanded', 'false');
     anchor = undefined;
+    if (hadAnchor) wakeFrames();
   }
 
   function scheduleClose() {
@@ -590,6 +778,7 @@
     popover.replaceChildren(...content);
     popover.hidden = false;
     placeCard();
+    wakeFrames();
     if (focus) popover.querySelector('button')?.focus();
   }
 
@@ -999,8 +1188,13 @@
       mounted.delete(composer);
     }
 
+    let mountedNew = false;
     for (const [index, composer] of composers.entries()) {
-      const track = mounted.get(composer) ?? createOverlay(composer);
+      let track = mounted.get(composer);
+      if (!track) {
+        track = createOverlay(composer);
+        mountedNew = true;
+      }
       const { overlay } = track;
       if (overlay.parentElement !== composer) composer.append(overlay);
       mounted.set(composer, track);
@@ -1017,7 +1211,8 @@
         layoutTrack(track);
       }
     }
-    updateFrames();
+    if (mountedNew) wakeFrames();
+    else updateFrames();
   }
 
   function scheduleSync() {
@@ -1045,9 +1240,23 @@
   function trackPointer(event) {
     if (event.pointerType === 'touch' || !animate()) return;
     pointer = { x: event.clientX, y: event.clientY };
+    if (frameTimer !== undefined) {
+      for (const track of mounted.values()) {
+        const b = track.bounds;
+        if (!b || (pointer.x >= b.box.left - 48 && pointer.x <= b.box.left + b.width + 48
+            && pointer.y >= b.box.top - 56 && pointer.y <= b.box.bottom + 56)) {
+          wakeFrames();
+          break;
+        }
+      }
+    }
   }
 
-  function clearPointer() { pointer = undefined; }
+  function clearPointer() {
+    if (!pointer) return;
+    pointer = undefined;
+    wakeFrames();
+  }
 
   const observer = new MutationObserver(scheduleSync);
 
@@ -1070,9 +1279,11 @@
       listen(listeners, document, 'pointerdown', outsideCard);
       listen(listeners, document, 'keydown', escapeCard);
       listen(listeners, window, 'popstate', scheduleSync);
-      listen(listeners, window, 'resize', placeCard);
-      listen(listeners, window, 'scroll', placeCard, true);
+      listen(listeners, window, 'resize', () => { invalidateBounds(); placeCard(); });
+      listen(listeners, window, 'scroll', () => { invalidateBounds(); placeCard(); }, true);
       void connect();
+    } else if (hasRaf) {
+      listen(listeners, window, 'resize', invalidateBounds);
     }
   }
 

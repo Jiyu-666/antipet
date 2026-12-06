@@ -1008,16 +1008,17 @@ test('task context menus poke while task left click jumps and idle or ambient cl
   assert.equal(inside.overlay().querySelector('.antipet-ghost-emote'), null);
 });
 
-test('one RAF serves all overlays and pauses for hidden, reduced, and still motion', (t) => {
+test('one adaptive frame loop serves all overlays and pauses for hidden, reduced, and still motion', (t) => {
   const browser = animatedBrowser(t);
   const split = browser.composer();
   browser.observers[0].callback();
   browser.advance(250);
-  assert.equal(browser.frames.size, 1);
+  assert.equal(browser.frames.size + browser.timers.size, 1);
   assert.equal(browser.overlay().dataset.roaming, '1');
   assert.equal(browser.overlay(split).dataset.roaming, '1');
   browser.reduced(true);
   assert.equal(browser.frames.size, 0);
+  assert.equal(browser.timers.size, 0);
   assert.equal(browser.overlay().dataset.roaming, undefined);
   assert.deepEqual(browser.overlay().children.map((el) => el.style.get('--ghost-slot')), ['0.25', '0.5', '0.75']);
   browser.reduced(false);
@@ -1025,13 +1026,55 @@ test('one RAF serves all overlays and pauses for hidden, reduced, and still moti
   browser.document.hidden = true;
   browser.fire(browser.document, 'visibilitychange');
   assert.equal(browser.frames.size, 0);
+  assert.equal(browser.timers.size, 0);
   browser.document.hidden = false;
   browser.fire(browser.document, 'visibilitychange');
   assert.equal(browser.frames.size, 1);
   const still = animatedBrowser(t, { motion: 'still' });
   assert.equal(still.frames.size, 0);
+  assert.equal(still.timers.size, 0);
   assert.equal(still.overlay().children[0].dataset.phase, undefined);
   assert.equal(still.overlay().children[0].style.get('--ghost-slot'), '0.25');
+});
+
+test('adaptive cadence throttles roaming frames, caches layout bounds, and steps aurora colors', (t) => {
+  const browser = animatedBrowser(t, { count: 1, motion: 'calm' });
+  const overlay = browser.overlay();
+  const rectCalls = t.mock.method(overlay, 'getBoundingClientRect').mock;
+  const rafCalls = t.mock.method(browser.window, 'requestAnimationFrame').mock;
+  browser.advance(16);
+  rectCalls.resetCalls();
+  rafCalls.resetCalls();
+  browser.advance(1000);
+  assert.ok(rafCalls.callCount() <= 20, 'expected throttled RAF count, got ' + rafCalls.callCount());
+  assert.ok(rectCalls.callCount() <= 4, 'expected cached bounds reads, got ' + rectCalls.callCount());
+  const reaction = overlay.querySelector('.antipet-ghost-reaction');
+  const firstColor = reaction.style.get('--antipet-ghost-aurora');
+  assert.ok(firstColor && firstColor.startsWith('#'));
+  browser.advance(6000);
+  assert.notEqual(reaction.style.get('--antipet-ghost-aurora'), firstColor);
+});
+
+test('compositor glide runs smoothly when pointer is far and yields instantly when pointer approaches', async (t) => {
+  const browser = animatedBrowser(t, { mode: 'live', motion: 'calm' });
+  const task = ghostTask('cccccccc', 'running');
+  await browser.snapshot([task]);
+  const trigger = ghostButton(browser.overlay(), task.conversationId);
+  const lane = trigger.parentElement;
+  browser.advance(16);
+  assert.equal(lane.dataset.positioned, '1');
+  assert.equal(lane.dataset.gliding, undefined);
+  browser.advance(32);
+  assert.equal(lane.dataset.gliding, '1');
+  assert.match(lane.style.transform, /^translate3d\(/);
+  const farX = ghostX(trigger);
+  browser.fire(browser.document, 'pointermove', { clientX: 100 + farX, clientY: 112 });
+  browser.advance(16);
+  assert.equal(lane.dataset.gliding, undefined);
+  browser.fire(browser.document, 'pointermove', { clientX: 10, clientY: 400 });
+  browser.advance(160);
+  assert.equal(lane.dataset.gliding, '1');
+  assert.notEqual(ghostX(trigger), farX);
 });
 
 test('unmount and cleanup release every listener, animation frame, timer, and live request', async (t) => {
